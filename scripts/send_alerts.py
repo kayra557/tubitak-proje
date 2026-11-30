@@ -14,13 +14,20 @@ import json
 import logging
 import os
 
-from backend import alerts, places, service, store
+from backend import alerts, service, store
 from backend.config import GEE_KEY_FILE
 from backend.sheets import read_subscribers
-from backend.store_source import StoreSource
 
 log = logging.getLogger("send_alerts")
 STATE = store.STORE_DIR / "alerts_state.json"
+
+
+def _place(report: dict) -> str:
+    """Kişisel bilgi içermeyen konum adı: "Çumra (Konya) yakını" veya "Sivas ili"."""
+    near = report.get("near")
+    if near:
+        return f"{near['name']} ({near['province']}) yakını"
+    return f"{report['il']} ili" if report.get("il") else "Türkiye"
 
 
 def _key(sub: dict) -> str:
@@ -48,7 +55,7 @@ def process(subs: list[dict], state: dict, send=alerts.send_email) -> list[dict]
             try:
                 if send(sub.get("email"), subject, message):
                     welcomed.append(k)
-                    log.info("Hoş geldin e-postası gönderildi (%s yakını).", places.nearest(sub["lat"], sub["lon"])["name"])
+                    log.info("Hoş geldin e-postası gönderildi (%s).", _place(report))
                 else:
                     log.warning("Hoş geldin e-postası gönderilmedi: e-posta adresi veya SMTP ayarı eksik.")
             except Exception as exc:
@@ -64,8 +71,7 @@ def process(subs: list[dict], state: dict, send=alerts.send_email) -> list[dict]
             log.warning("E-posta gönderilemedi: %s", exc)
             continue  # gönderilmediyse kaydetme; sonraki çalıştırmada tekrar denenir
         state["sent"][k] = cur["t"]
-        np = places.nearest(sub["lat"], sub["lon"])
-        entry = {"period": cur["t"], "place": f"{np['name']} ({np['province']}) yakını",
+        entry = {"period": cur["t"], "place": _place(report),
                  "class": cur["class"], "class_label": cur["class_label"], "vci": cur["vci"],
                  "delivered": delivered, "date": dt.date.today().isoformat()}
         state["public"].insert(0, entry)
@@ -80,11 +86,11 @@ def main():
     if not sheet_id or not GEE_KEY_FILE:
         log.info("ABONE_SHEET_ID veya GEE anahtarı yok; uyarı kontrolü atlandı.")
         return
-    stores = store.load_all()
-    if not stores:
+    src = service.real_source()
+    if src is None:
         log.info("Depoda uydu verisi yok; uyarı kontrolü atlandı.")
         return
-    service.set_source(StoreSource(stores))
+    service.set_source(src)
     subs = read_subscribers(sheet_id, GEE_KEY_FILE)
     state = load_state()
     new = process(subs, state)

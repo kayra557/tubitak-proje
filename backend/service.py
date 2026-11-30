@@ -2,52 +2,45 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections import defaultdict
 
-from . import analysis, places
-from .config import DATA_MODE, REGIONS
+from . import analysis, places, regions
+from .config import DATA_MODE
 from .demo_source import DemoSource
 
 log = logging.getLogger(__name__)
 _source = None
-_source_error = None
+_lock = threading.Lock()  # aynı anda gelen istekler veriyi birden çok kez hazırlamasın
+NEAR_PLACE_KM = 25
 
 
-def _store_source():
-    """data/store içinde tüm bölgeler için gerçek uydu verisi varsa onu kullanır."""
+def real_source():
+    """data/store/tr.json içinde gerçek (Earth Engine) uydu verisi varsa onu döner, yoksa None."""
     from . import store
     from .store_source import StoreSource
 
-    stores = store.load_all()
-    if set(stores) == set(REGIONS) and all(st["source"] == "gee" for st in stores.values()):
-        return StoreSource(stores)
+    st = store.load_current()
+    if st and st["source"] == "gee":
+        try:
+            return StoreSource(st)
+        except ValueError as exc:
+            log.warning("Kayıtlı veri kullanılamadı: %s", exc)
     return None
 
 
 def source():
-    """Veri kaynağı seçimi (DATA_MODE):
-    auto  → kayıtlı gerçek veri (data/store) → canlı GEE → demo
-    store → yalnızca kayıtlı veri,  gee → yalnızca canlı GEE,  demo → yapay veri
-    """
-    global _source, _source_error
-    if _source is None:
+    """Veri kaynağı (DATA_MODE): auto → kayıtlı gerçek veri, yoksa demo; store → yalnızca gerçek; demo → yapay."""
+    global _source
+    if _source is not None:
+        return _source
+    with _lock:
+        if _source is not None:
+            return _source
         if DATA_MODE in ("auto", "store"):
-            try:
-                _source = _store_source()
-            except ValueError as exc:
-                log.warning("Kayıtlı veri kullanılamadı: %s", exc)
+            _source = real_source()
             if _source is None and DATA_MODE == "store":
                 raise RuntimeError("data/store içinde kullanılabilir gerçek veri yok")
-        if _source is None and DATA_MODE in ("auto", "gee"):
-            try:
-                from .gee_source import GEESource
-                _source = GEESource()
-                log.info("Google Earth Engine bağlantısı kuruldu.")
-            except Exception as exc:
-                _source_error = str(exc)
-                if DATA_MODE == "gee":
-                    raise
-                log.warning("GEE kullanılamıyor, demo veriye geçiliyor: %s", exc)
         if _source is None:
             _source = DemoSource()
     return _source
@@ -61,17 +54,8 @@ def set_source(src) -> None:
 def status() -> dict:
     src = source()
     y, m = src.latest()
-    out = {"mode": src.mode, "label": src.label, "latest": {"year": y, "month": m},
-           "point_scale": src.point_scale, "live": src.live, "gee_error": _source_error}
-    if hasattr(src, "coverage"):
-        out["coverage"] = src.coverage()
-    return out
-
-
-def regions() -> list[dict]:
-    return [{"id": rid, "name": r["name"], "center": r["center"], "zoom": r["zoom"],
-             "peak_month": r["peak_month"],
-             "polygon": r["polygon"]} for rid, r in REGIONS.items()]
+    return {"mode": src.mode, "label": src.label, "latest": {"year": y, "month": m},
+            "point_scale": src.point_scale, "coverage": src.coverage()}
 
 
 def region_map(region_id: str, year: int, month: int) -> dict:
@@ -80,18 +64,19 @@ def region_map(region_id: str, year: int, month: int) -> dict:
             "region": region_id, "year": year, "month": month}
 
 
-def drought_history(region_id: str, month: int) -> list[dict]:
-    """Seçilen ay için her yıl kurak (VCI < 35) tarım alanı oranı."""
-    from .config import FIRST_YEAR
-
-    ly, lm = source().latest()
-    out = []
-    for y in range(FIRST_YEAR, ly + 1):
-        if (y, month) > (ly, lm):
-            break
-        s = analysis.summarize_cells(source().region_map(region_id, y, month)["features"])
-        out.append({"year": y, "drought_percent": s["drought_percent"], "mean_vci": s["mean_vci"],
-                    "mean_ndvi": s["mean_ndvi"]})
+def drought_history(region_id: str) -> dict[int, list[dict]]:
+    """Her takvim ayı için yıllara göre kurak (VCI < 35) tarım alanı oranı."""
+    src = source()
+    out: dict[int, list[dict]] = {}
+    for m in range(1, 13):
+        rows = []
+        for key in src.keys:
+            if int(key[5:]) != m:
+                continue
+            s = src.region_classes(region_id, key)
+            rows.append({"year": int(key[:4]), "drought_percent": s["drought_percent"],
+                         "mean_vci": s["mean_vci"], "mean_ndvi": s["mean_ndvi"]})
+        out[m] = rows
     return out
 
 
@@ -125,19 +110,17 @@ def _analyze_series(series: list[dict], peak_month: int) -> dict:
 
 
 def region_timeseries(region_id: str) -> dict:
-    reg = REGIONS[region_id]
+    reg = regions.registry()[region_id]
     return {"region": region_id, **_analyze_series(source().region_monthly(region_id), reg["peak_month"])}
 
 
 def point_report(lat: float, lon: float) -> dict:
+    """Tıklanan noktayı içeren karenin (≈10 km) 2017'den bugüne raporu."""
     src = source()
-    series = src.point_monthly(lat, lon)
-    peak = 5
-    region_id = None
-    for rid, reg in REGIONS.items():
-        if analysis.point_in_polygon(lon, lat, reg["polygon"]):
-            peak, region_id = reg["peak_month"], rid
-            break
+    i = src.cell_at(lat, lon)
+    series = src.cell_series(i) if i is not None else []
+    basin = regions.basin_at(lon, lat)
+    peak = regions.registry()[basin]["peak_month"] if basin else 5
     res = _analyze_series(series, peak)
     # Son ayın VCI'si: aynı ayın tüm yıllarıyla kıyas
     last = next((r for r in reversed(series) if r["ndvi"] is not None), None)
@@ -152,5 +135,10 @@ def point_report(lat: float, lon: float) -> dict:
                    "class": cls["key"], "class_label": cls["label"], "color": cls["color"],
                    "ndvi_change": round(last["ndvi"] - prev, 3) if prev is not None else None}
         res["advice"] = analysis.farmer_advice(v, res["trend"], res["phenology"], m)
-    return {"lat": lat, "lon": lon, "region": region_id, "nearest_place": places.nearest(lat, lon),
+    cell = src.cells[i] if i is not None else None
+    il_id = cell["il"] if cell else regions._province_at(lon, lat)
+    near = places.nearest(lat, lon)
+    return {"lat": lat, "lon": lon, "cell": cell["id"] if cell else None, "region": basin,
+            "il": regions.province_name(il_id), "il_id": il_id,
+            "near": near if near["distance_km"] <= NEAR_PLACE_KM else None,
             "current": current, **res}

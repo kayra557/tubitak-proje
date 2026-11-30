@@ -22,32 +22,74 @@ def demo():
     service.set_source(None)
 
 
+def test_regions_cover_turkey():
+    from backend import regions
+
+    cells = regions.national_cells()
+    reg = regions.registry()
+    ils = [r for r in reg.values() if r["kind"] == "il"]
+    assert len(ils) == 81 and sorted(r["plate"] for r in ils) == list(range(1, 82))
+    # Her kare tam olarak bir ile aittir
+    assert sum(len(r["cells"]) for r in ils) == len(cells) == len(reg["tr"]["cells"])
+    assert reg["il-42"]["name"] == "Konya" and len(reg["konya"]["cells"]) > 400
+    ankara = next(c for c in cells if c["il"] == "il-06")
+    assert regions.province_name(ankara["il"]) == "Ankara"
+
+
 def test_store_roundtrip(tmp_store):
-    cells = analysis.grid_cells(store.REGIONS["gediz"]["polygon"])
-    st = store.new_store("gediz", "gee", [{**c, "crop": 0.5} for c in cells])
-    store.set_month(st, "2020-05", [0.123456] + [None] * (len(cells) - 1))
+    st = store.new_store("gee")
+    for i, c in enumerate(st["cells"]):
+        c["crop"] = 0.6 if i % 50 == 0 else 0.0
+    chunks = store.chunks(st)
+    assert len(chunks) == 1 and len(chunks[0]) == len(store.active_indices(st))
+    store.set_chunk(st, "2020-05", 0, 2, chunks[0][:3], [0.123456, None, 0.5])
+    assert not store.is_complete(st, "2020-05") and store.latest_key(st) is None
+    store.set_chunk(st, "2020-05", 1, 2, chunks[0][3:5], [0.2, 0.3])
+    assert store.is_complete(st, "2020-05")
     store.save(st)
-    back = store.load("gediz")
-    assert store.is_current(back, "gediz")
-    assert back["months"]["2020-05"][0] == 0.1235
+    back = store.load_current()
+    assert back["months"]["2020-05"][chunks[0][0]] == 0.1235
     assert store.latest_key(back) == "2020-05"
-    assert set(store.load_all()) == {"gediz"}
+    # Tamamlanmış ay yeniden çekilirken tamam kalır, değerler güncellenir
+    store.set_chunk(back, "2020-05", 0, 2, chunks[0][:1], [0.9])
+    assert store.is_complete(back, "2020-05") and back["months"]["2020-05"][chunks[0][0]] == 0.9
 
 
 def test_store_source_basics(demo):
-    m = demo.region_map("konya", 2021, 5)
+    m = demo.region_map("il-42", 2021, 5)
     vcis = [f["properties"]["vci"] for f in m["features"] if f["properties"]["vci"] is not None]
     assert vcis and all(0 <= v <= 100 for v in vcis)
+    assert {f["properties"]["il"] for f in m["features"]} == {"Konya"}
     assert demo.coverage()["complete"]
-    assert demo.point_monthly(41.0, 29.0) == []  # İstanbul: izlenen alan dışında
+    assert demo.point_monthly(40.0, 25.0) == []  # Ege Denizi: izlenen alan dışında
     series = demo.region_monthly("menderes")
     assert series[-1]["t"] == "%d-%02d" % demo.latest() and series[-1]["ndvi"] is not None
+    # Türkiye özeti illerin toplamıdır
+    key = "2021-05"
+    tr = demo.region_classes("tr", key)["cell_count"]
+    assert tr == sum(demo.region_classes(r, key)["cell_count"] for r in
+                     __import__("backend.regions", fromlist=["x"]).registry() if r.startswith("il-"))
 
 
-def test_store_source_requires_every_region_to_have_data(tmp_store):
-    st = store.new_store("konya", "gee", [{"id": "a", "lat": 38, "lon": 33, "bbox": [32.9, 37.9, 33.1, 38.1], "crop": 1}])
+def test_store_source_needs_complete_month(tmp_store):
+    st = store.new_store("gee")
     with pytest.raises(ValueError):
-        StoreSource({"konya": st})
+        StoreSource(st)
+
+
+def test_api_payloads_are_aligned(demo):
+    from backend import api
+
+    cells = api.cells()["cells"]
+    key = api.month_keys()[-1]
+    g = api.grid(key)
+    assert len(g["ndvi"]) == len(cells)
+    regs = api.regions_list()
+    assert regs[0]["id"] == "tr" and len(regs[0]["cells"]) == len(cells)
+    konya = next(r for r in regs if r["id"] == "il-42")
+    assert {cells[k][3] for k in konya["cells"]} == {"il-42"}
+    with pytest.raises(KeyError):
+        api.resolve("api/yok.json")
 
 
 def test_build_site_demo(tmp_path, demo):
@@ -55,17 +97,28 @@ def test_build_site_demo(tmp_path, demo):
 
     out = tmp_path / "site"
     res = build(out, force_demo=True, with_raster=False)
-    assert res["mode"] == "demo" and res["maps"] > 300
+    assert res["mode"] == "demo" and res["months"] > 100 and res["regions"] == 85
     status = json.loads((out / "api/status.json").read_text(encoding="utf-8"))
     assert status["static"] and status["point_scale"] == "cell"
     assert "window.KG_STATIC = true" in (out / "index.html").read_text(encoding="utf-8")
-    y, m = status["latest"]["year"], status["latest"]["month"]
-    feat = json.loads((out / f"api/map/konya/{y}-{m:02d}.json").read_text(encoding="utf-8"))["features"][0]
-    cell = json.loads((out / f"api/cell/konya/{feat['properties']['id']}.json").read_text(encoding="utf-8"))
-    assert cell["current"]["vci"] == feat["properties"]["vci"]
-    assert (out / "static/app.js").exists() and (out / "api/drought-history/gediz/7.json").exists()
+    key = "%d-%02d" % (status["latest"]["year"], status["latest"]["month"])
+    cells = json.loads((out / "api/cells.json").read_text(encoding="utf-8"))["cells"]
+    g = json.loads((out / f"api/grid/{key}.json").read_text(encoding="utf-8"))
+    k = next(i for i, v in enumerate(g["vci"]) if v is not None)
+    cell = json.loads((out / f"api/cell/{cells[k][0]}.json").read_text(encoding="utf-8"))
+    assert round(cell["current"]["vci"]) == g["vci"][k]
+    for f in ("static/app.js", "api/timeseries/il-42.json", "api/drought-history/tr.json", "api/provinces.geojson"):
+        assert (out / f).exists(), f
     # Demo yayında uyarı listesi boş olmalı (gerçek uyarılar karışmasın)
     assert json.loads((out / "api/alerts.json").read_text(encoding="utf-8")) == []
+
+
+def test_build_site_require_real(tmp_path, tmp_store):
+    from scripts.build_site import NoRealData, build
+
+    with pytest.raises(NoRealData):
+        build(tmp_path / "site", require_real=True, with_raster=False)
+    assert not (tmp_path / "site").exists()
 
 
 def test_parse_form_rows():
@@ -128,59 +181,62 @@ def test_in_season():
     assert season_label(5) == "Mart–Haziran"
 
 
-def test_update_data_with_fake_gee(tmp_store, monkeypatch):
-    """Sahte bir Earth Engine ile aylık güncelleme döngüsü: eksik aylar çekilir, hata veren ay sonraya kalır."""
+class FakeGEE:
+    """Sahte Earth Engine: her 40. karede tarım var; istenen (ay, ilk kare) çağrısı hata verir."""
+    fail = None
+    calls: list = []
+
+    def crop_fractions(self, cells):
+        return [0.6 if c["id"].endswith("5") and hash(c["id"]) % 40 == 0 else 0.0 for c in cells]
+
+    def grid_month(self, y, m, cells):
+        FakeGEE.calls.append((y, m))
+        if (y, m) == FakeGEE.fail:
+            raise RuntimeError("Computation timed out")
+        return [0.2 + m / 100] * len(cells)
+
+
+def _fake_gee(monkeypatch):
     import backend.gee_source as gs
     from scripts import update_data
 
-    calls = []
-
-    class FakeGEE:
-        def crop_fractions(self, rid, cells):
-            return [0.6] * len(cells)
-
-        def grid_month(self, rid, y, m, cells):
-            calls.append((rid, y, m))
-            if (rid, y, m) == ("gediz", 2019, 7):
-                raise RuntimeError("Computation timed out")
-            return [0.2 + m / 100] * len(cells)
-
+    FakeGEE.calls = []
     monkeypatch.setattr(gs, "GEESource", FakeGEE)
     monkeypatch.setattr(update_data, "_with_retry", lambda fn, *a, **k: fn(*a))
-    monkeypatch.setattr("sys.argv", ["update_data", "--regions", "gediz", "--workers", "2"])
+    monkeypatch.setattr(store, "CHUNK", 100000)  # testte tek parça
+    return update_data
+
+
+def test_update_data_with_fake_gee(tmp_store, monkeypatch):
+    """Sahte bir Earth Engine ile aylık güncelleme döngüsü: eksik aylar çekilir, hata veren ay sonraya kalır."""
+    update_data = _fake_gee(monkeypatch)
+    FakeGEE.fail = (2019, 7)
+    monkeypatch.setattr("sys.argv", ["update_data", "--workers", "2"])
     update_data.main()
-    st = store.load("gediz")
-    assert "2019-07" not in st["months"] and "2019-06" in st["months"]
-    n = len(st["months"])
+    st = store.load_current()
+    assert store.active_indices(st)
+    assert not store.is_complete(st, "2019-07") and store.is_complete(st, "2019-06")
+    n = len(store.complete_months(st))
     # İkinci çalıştırma: sadece eksik ay + son 2 ay yenilenir
-    calls.clear()
+    FakeGEE.calls = []
+    FakeGEE.fail = None
     update_data.main()
-    assert len(calls) == 3 and ("gediz", 2019, 7) in calls
-    assert len(store.load("gediz")["months"]) == n
+    assert len(FakeGEE.calls) == 3 and (2019, 7) in FakeGEE.calls
+    assert len(store.complete_months(store.load_current())) == n + 1
 
 
-def test_update_data_time_limit_keeps_regions_in_step(tmp_store, monkeypatch):
-    """Süre erken biterse bile her bölgenin en güncel ayı çekilmiş olmalı (site demoya düşmesin)."""
+def test_update_data_time_limit_fetches_newest_first(tmp_store, monkeypatch):
+    """Süre erken biterse en güncel aylar hazır olmalı (site eski veriyle kalmasın)."""
     import itertools
 
-    import backend.gee_source as gs
     from backend.sources_common import latest_month
-    from scripts import update_data
 
-    class FakeGEE:
-        def crop_fractions(self, rid, cells):
-            return [1.0] * len(cells)
-
-        def grid_month(self, rid, y, m, cells):
-            return [0.3] * len(cells)
-
+    update_data = _fake_gee(monkeypatch)
+    FakeGEE.fail = None
     clock = itertools.count(0, 60)  # her çağrıda 1 dakika geçmiş gibi
-    monkeypatch.setattr(gs, "GEESource", FakeGEE)
     monkeypatch.setattr(update_data.time, "monotonic", lambda: next(clock))
     monkeypatch.setattr("sys.argv", ["update_data", "--max-minutes", "5", "--workers", "1"])
     update_data.main()
-    latest = "%d-%02d" % latest_month()
-    for rid in store.REGIONS:
-        st = store.load(rid)
-        assert latest in st["months"], rid
-        assert len(st["months"]) <= 2
+    st = store.load_current()
+    done = store.complete_months(st)
+    assert "%d-%02d" % latest_month() in done and len(done) <= 5

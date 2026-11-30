@@ -18,24 +18,29 @@ def client(tmp_path, monkeypatch):
 
 
 def test_status_and_regions(client):
-    assert client.get("/api/status").json["mode"] == "demo"
-    ids = {r["id"] for r in client.get("/api/regions").json}
-    assert ids == {"konya", "gediz", "menderes"}
+    st = client.get("/api/status.json").json
+    assert st["mode"] == "demo" and st["static"] is False
+    regs = client.get("/api/regions.json").json
+    kinds = {}
+    for r in regs:
+        kinds.setdefault(r["kind"], []).append(r["id"])
+    assert kinds["ulke"] == ["tr"] and len(kinds["il"]) == 81
+    assert set(kinds["havza"]) == {"konya", "gediz", "menderes"}
 
 
-def test_map(client):
-    d = client.get("/api/map?region=konya&year=2021&month=5").json
-    assert d["features"] and d["summary"]["drought_percent"] > 50  # 2021 kurak yıl
-    assert client.get("/api/map?region=yok").status_code == 400
-    assert client.get("/api/map?year=2099&month=1").status_code == 400
-
-
-def test_timeseries_and_point(client):
-    ts = client.get("/api/timeseries?region=gediz").json
-    assert ts["trend"]["slope"] < 0
-    p = client.get("/api/point?lat=37.9&lon=32.6").json
-    assert p["region"] == "konya" and p["current"]["vci"] is not None and p["advice"]
-    assert client.get("/api/point?lat=60&lon=10").status_code == 400
+def test_grid_and_cell(client):
+    st = client.get("/api/status.json").json
+    key = "%d-%02d" % (st["latest"]["year"], st["latest"]["month"])
+    cells = client.get("/api/cells.json").json["cells"]
+    g = client.get(f"/api/grid/{key}.json").json
+    assert len(g["vci"]) == len(g["ndvi"]) == len(cells)
+    rep = client.get(f"/api/cell/{cells[0][0]}.json").json
+    assert rep["cell"] == cells[0][0] and rep["il"] and rep["monthly"]
+    assert client.get("/api/grid/2099-01.json").status_code == 404
+    assert client.get("/api/cell/yok.json").status_code == 404
+    assert client.get("/api/timeseries/il-42.json").json["region"] == "il-42"
+    dh = client.get("/api/drought-history/tr.json").json
+    assert set(dh) == {str(m) for m in range(1, 13)}
 
 
 def test_subscription_and_alert_flow(client, monkeypatch):
@@ -49,7 +54,7 @@ def test_subscription_and_alert_flow(client, monkeypatch):
     assert len(first["new_alerts"]) == 1
     # Aynı dönem için ikinci kez uyarı üretilmez
     assert client.post("/api/alerts/check").json["new_alerts"] == []
-    assert client.get("/api/alerts").json[0]["delivered"] == "site"
+    assert client.get("/api/alerts.json").json[0]["delivered"] == "site"
     sid = r.json["id"]
     assert client.delete(f"/api/subscriptions/{sid}").json["deleted"]
     assert client.post("/api/subscriptions", json={"name": "", "lat": 37, "lon": 32}).status_code == 400

@@ -4,7 +4,7 @@
 
 Türkiye'de kuraklık her yıl daha kötüleşiyor. Konya Kapalı Havzası, Gediz ve Büyük Menderes havzaları su
 kıtlığı riskine yaklaşıyor; çiftçiler hangi arazinin kuruduğunu çoğu zaman geç fark ediyor.
-Bu proje, **ücretsiz ve açık Sentinel-2 uydu verisini** Google Earth Engine ile işleyerek tarım alanlarındaki
+Bu proje, **ücretsiz ve açık Sentinel-2 uydu verisini** Google Earth Engine ile işleyerek Türkiye'nin 81 ilindeki tarım alanlarının
 bitki örtüsünü (NDVI) izleyen, kuruyan alanları haritada işaretleyen ve abone olan çiftçiye
 **uyarı gönderen** bir web sitesidir.
 
@@ -31,8 +31,11 @@ bitki örtüsünü (NDVI) izleyen, kuruyan alanları haritada işaretleyen ve ab
 
 ## Sitenin özellikleri
 
-- 3 havza (Konya, Gediz, Büyük Menderes) için ~10 km'lik ızgarada kuraklık haritası (VCI / NDVI / geçen yıla göre değişim)
-- GEE modunda 10 m çözünürlüklü gerçek NDVI/VCI raster katmanı
+- **Bütün Türkiye ve 81 il:** Türkiye ~10 km'lik ~8 bin kareye bölünür, her kare bir ile aittir. Türkiye haritasında
+  her il kurak tarım alanı oranına göre renklenir ve en kurak 10 il listelenir; bir ile tıklayınca ilin içinde
+  hangi bölgenin kurak, hangisinin sağlıklı olduğu kare kare görünür (VCI / NDVI / geçen yıla göre değişim)
+- Öne çıkan 3 tarım havzası (Konya Kapalı, Gediz, Büyük Menderes) ayrıca seçilebilir; bunlar için son ayın
+  10 m çözünürlüklü NDVI/VCI görüntüsü de vardır
 - **"Yılları oynat"**: aynı ayın 2017'den bugüne kuraklık haritasını animasyonla gösterir
 - Grafikler: aylık NDVI serisi, yıldan yıla büyüme mevsimi + eğilim çizgisi, yıllara göre kurak alan oranı, bu yıl vs. ortalama yıl
 - **Tarla analizi**: haritada herhangi bir noktaya tıklayın → 2017'den bugüne NDVI geçmişi, güncel durum ve öneriler
@@ -71,7 +74,7 @@ Leaflet ve Chart.js projenin içinde (`frontend/static/vendor/`) olduğundan sit
 4. Sayfanın sağ üstünde **"Google Earth Engine (Sentinel-2)"** yazısını görmelisiniz.
 
 İlk sorgular uydu verisi işlendiği için birkaç dakika sürebilir; sonuçlar `data/cache/` içinde saklanır.
-Veri kaynağı sırası: `data/store`'da kayıtlı gerçek veri → canlı Earth Engine → demo. `DATA_MODE=store`, `DATA_MODE=gee` veya `DATA_MODE=demo` ile biri zorlanabilir (`gee` modunda tıklanan nokta için tek tarla ölçeğinde canlı analiz yapılır).
+Veri kaynağı: `data/store/tr.json`'da kayıtlı gerçek veri varsa o, yoksa demo. `DATA_MODE=store` (yalnızca gerçek) veya `DATA_MODE=demo` ile biri zorlanabilir. Earth Engine'e yalnızca `scripts/update_data.py` bağlanır.
 
 ### E-posta uyarıları
 
@@ -119,8 +122,9 @@ Earth Engine kotası harcamaz; site hiç uyumaz ve ücretsizdir.
    (öğrenciler GitHub Student Developer Pack ile özel repoda da kullanabilir).
 5. **Kodu `main` dalına alın** (pull request'i birleştirin). Otomatik çalışma sadece `main` dalında olur.
 6. **İlk veri çekimi:** repo → *Actions → "Uydu verisini güncelle ve siteyi yayınla" → Run workflow*.
-   2017'den bugüne ~117 ay × 3 bölge çekilir; bir çalıştırma en fazla 5 saat sürer. Bitmezse site
-   "Geçmiş uydu verisi yükleniyor: X/Y ay" uyarısı gösterir; workflow'u tekrar çalıştırın, kaldığı yerden devam eder.
+   2017'den bugüne ~118 ay × Türkiye'nin bütün tarım kareleri çekilir (600'lük parçalar hâlinde); bir çalıştırma
+   en fazla 5 saat sürer. Bitmezse site "Geçmiş uydu verisi yükleniyor: X/Y ay" uyarısı gösterir; workflow'u
+   tekrar çalıştırın, kaldığı yerden devam eder. Gerçek veri hiç yokken site yayınlanmaz, eski site yayında kalır.
 
 Site adresi: `https://<kullanıcı-adı>.github.io/tubitak-proje/`. `GEE_KEY_JSON` yoksa site demo
 (yapay) veriyle yayınlanır ve bunu açıkça yazar.
@@ -151,16 +155,19 @@ e-posta görünmez; repoda kime gönderildiği yalnızca tek yönlü özet (hash
 ```
 backend/
   app.py            Flask sunucusu ve REST API (yerel kullanım)
-  config.py         Bölgeler, eşikler, ortam değişkenleri
-  gee_source.py     Google Earth Engine: Sentinel-2, bulut maskesi, NDVI, VCI, ızgara ve görüntü sorguları
-  store.py          Uydu verisi deposu (data/store/*.json – aylık ızgara NDVI değerleri)
-  store_source.py   Depodan çalışan veri kaynağı (hızlı, internetsiz)
+  config.py         Havza sınırları, eşikler, ortam değişkenleri
+  regions.py        Türkiye ızgarası (~10 km kareler), 81 il ve havzalar; her karenin ili
+  gee_source.py     Google Earth Engine: Sentinel-2, bulut maskesi, NDVI; ızgara ve görüntü sorguları
+  store.py          Uydu verisi deposu (data/store/tr.json – her kare için aylık NDVI)
+  store_source.py   Depodan çalışan veri kaynağı: VCI, il/havza/Türkiye özetleri (hızlı, internetsiz)
+  api.py            Sitenin okuduğu veri dosyaları (api/...json); statik site ve Flask aynısını sunar
   demo_source.py    GEE yokken yapay veri üretici
   analysis.py       NDVI, VCI, sınıflandırma, eğilim, fenoloji, öneriler
   service.py        Veri kaynağı seçimi ve analiz katmanı
   alerts.py         Abonelik + uyarı (yerelde SQLite, e-posta)
   sheets.py         Google Formu yanıt tablosundan abonelik okuma
-  places.py         Havzalardaki il/ilçe merkezleri
+  places.py         Havzalardaki ilçe merkezleri (harita etiketleri, "en yakın yerleşim")
+data/provinces.geojson   81 ilin sadeleştirilmiş sınırları (geoBoundaries / OpenStreetMap)
 frontend/           index.html, static/app.js, static/style.css (Leaflet + Chart.js)
 scripts/
   update_data.py    GEE'den eksik ayları çekip data/store'a yazar (aylık)
@@ -168,27 +175,35 @@ scripts/
   build_site.py     Statik siteyi _site/ klasörüne üretir (GitHub Pages)
   check_alerts.py   Yerel sunucu için uyarı kontrolü (cron)
   export_qgis.py    QGIS için GeoJSON / GeoTIFF
+  prepare_provinces.py   il sınırlarını sadeleştirip data/provinces.geojson üretir (bir kez)
 .github/workflows/site.yml   Her ayın 5'inde: veri güncelle → uyarı gönder → siteyi yayınla
 tests/              pytest testleri  →  python -m pytest
 ```
 
-### API
+### Veri dosyaları (api/)
 
-| Uç nokta | Açıklama |
+Statik sitede dosya, yerel sunucuda (`python -m backend.app`) aynı adreslerden yanıt olarak sunulur:
+
+| Dosya | İçerik |
 |---|---|
-| `GET /api/status` | Veri modu ve en son ay |
-| `GET /api/regions` | İzlenen havzalar |
-| `GET /api/map?region=konya&year=2025&month=5` | Izgara GeoJSON + özet (+ GEE raster karo URL'leri) |
-| `GET /api/timeseries?region=konya` | Aylık seri, yıllık büyüme mevsimi, eğilim, fenoloji |
-| `GET /api/drought-history?region=konya&month=5` | Yıllara göre kurak alan oranı |
-| `GET /api/point?lat=37.9&lon=32.6` | Tek tarla raporu ve öneriler |
-| `GET /api/export.geojson?...` | QGIS için indirme |
-| `GET/POST /api/subscriptions`, `DELETE /api/subscriptions/<id>` | Çiftçi abonelikleri |
-| `GET /api/alerts`, `POST /api/alerts/check` | Uyarılar / kontrolü tetikle |
+| `api/status.json` | Veri modu, en son ay, kapsama |
+| `api/regions.json` | Türkiye, 3 havza, 81 il; her birinin kare sıra numaraları |
+| `api/provinces.geojson` | İl sınırları |
+| `api/cells.json` | Tarım karelerinin kimliği, konumu, ili, tarım oranı |
+| `api/grid/2025-05.json` | O ay her kare için NDVI, VCI, geçen yıla göre değişim (cells.json sırasıyla) |
+| `api/timeseries/<bölge>.json` | Aylık seri, yıllık büyüme mevsimi, eğilim, bitki takvimi |
+| `api/drought-history/<bölge>.json` | Her ay için yıllara göre kurak alan oranı |
+| `api/cell/<kare>.json` | Tek karenin raporu ve öneriler |
+| `api/alerts.json` | Gönderilen uyarıların kişisel bilgi içermeyen özeti |
+
+Bölge kimlikleri: `tr`, `konya`, `gediz`, `menderes`, `il-01` … `il-81` (plaka kodu).
+Yerel sunucuda ayrıca `GET/POST /api/subscriptions`, `DELETE /api/subscriptions/<id>`, `POST /api/alerts/check`.
 
 ## Sınırlamalar
 
 - Havza sınırları sadeleştirilmiş poligonlardır; resmî DSİ sınırlarını `data/regions/<id>.geojson` olarak eklerseniz otomatik kullanılır.
+- Bir kare, merkezinin düştüğü ile atanır; il sınırındaki kareler komşu ilin topraklarını da kısmen içerir.
+  Kıyıda merkezi denize düşen kareler analize girmez.
 - NDVI düşüşünün tek nedeni kuraklık değildir (hasat, nadas, ürün değişimi). VCI aynı ayı kıyasladığı için bu etkiyi azaltır ama tamamen yok etmez.
 - Statik sitede tıklanan noktanın analizi, o noktayı içeren ~10 km'lik karenin tarım alanı ortalamasıdır (tek tarla değil).
 - Hasat sonrası ve ekim öncesi aylarda tarlalar çıplak olduğundan VCI güvenilir değildir; site bu aylarda uyarı gösterir, çiftçi uyarıları yalnızca büyüme mevsiminde gönderilir.
@@ -200,10 +215,11 @@ tests/              pytest testleri  →  python -m pytest
 2. **Verim verisiyle doğrulama:** TÜİK il bazlı buğday verimi ile uydu kuraklık oranını karşılaştırmak.
 3. **Sulama hipotezi:** 2017–2026'da büyüme mevsimi NDVI'si kurak yıllar dışında azalmıyor; bunun yeraltı suyuyla sulamadan kaynaklanıp kaynaklanmadığını sulanan/sulanmayan alanları ayırarak test etmek.
 4. **Bulgular sayfası:** En kurak yıl, kurak alan oranı gibi özetleri sitede otomatik göstermek.
-5. **Sergi için QR kod** ve **yeni bölgeler** (Harran, Çukurova, Trakya, Sakarya Ovası).
+5. **Sergi için QR kod** ve ilçe düzeyinde analiz.
 6. **Kendi alan adı** (ör. kuraklikgozu.com) ve daha uzun dönem için Landsat 8/9 (2013'ten itibaren), toprak nemi için Sentinel-1 radar verisi.
 
 ## Veri kaynakları ve lisanslar
 
 Copernicus Sentinel-2 (ESA) · ESA WorldCover 10 m 2021 (CC BY 4.0) · Google Earth Engine ·
+İl sınırları: geoBoundaries (gbOpen TUR ADM1), © OpenStreetMap katkıcıları, CC BY-SA 2.0 ·
 Leaflet (BSD-2) · Chart.js (MIT) · Altlık: Esri World Imagery, OpenStreetMap.

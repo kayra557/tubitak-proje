@@ -1,4 +1,4 @@
-"""Google Earth Engine veri kaynağı (gerçek Sentinel-2 verisi).
+"""Google Earth Engine istemcisi: Sentinel-2 uydu verisinden NDVI çeker (gerçek veri).
 
 Kullanılan veri setleri:
   * COPERNICUS/S2_SR_HARMONIZED – Sentinel-2 L2A yüzey yansıtımı (10 m, ~5 günde bir)
@@ -9,19 +9,17 @@ Kullanılan veri setleri:
   2. SCL (sahne sınıflandırma) bandıyla bulut, gölge, kar pikselleri maskelenir
   3. NDVI = (B8 - B4) / (B8 + B4) hesaplanır
   4. Ay içindeki tüm görüntülerin medyanı alınarak aylık kompozit üretilir
-  5. Aynı ayın 2017'den bu yana min/max değerleriyle VCI (kuraklık indeksi) hesaplanır
-  6. Sonuçlar ızgara hücrelerine ortalanıp haritaya gönderilir
+  5. Kompozit, Türkiye ızgarasının her karesindeki tarım piksellerinin ortalaması olarak kaydedilir
+     (scripts/update_data.py); VCI ve diğer analizler bu kayıttan hesaplanır (backend/store_source.py)
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 
-from . import analysis
-from .config import (CACHE_DIR, FIRST_YEAR, GEE_KEY_FILE, GEE_PROJECT,
-                     GEE_SERVICE_ACCOUNT, REGIONS)
-from .sources_common import latest_month, month_range
+from . import regions
+from .config import FIRST_YEAR, GEE_KEY_FILE, GEE_PROJECT, GEE_SERVICE_ACCOUNT, GRID_STEP
+from .sources_common import latest_month
 
 log = logging.getLogger(__name__)
 
@@ -30,22 +28,7 @@ NDVI_PALETTE = ["#a50026", "#d73027", "#f46d43", "#fdae61", "#fee08b",
 VCI_PALETTE = ["#b2182b", "#ef8a62", "#fddb6d", "#a6d96a", "#1a9850"]
 
 
-def _disk_cache(key: str, producer):
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    path = CACHE_DIR / (hashlib.sha1(key.encode()).hexdigest() + ".json")
-    if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
-    value = producer()
-    path.write_text(json.dumps(value), encoding="utf-8")
-    return value
-
-
 class GEESource:
-    mode = "gee"
-    label = "Google Earth Engine (Sentinel-2)"
-    point_scale = "field"
-    live = True
-
     def __init__(self):
         import ee  # sadece GEE modunda gerekli
 
@@ -59,7 +42,7 @@ class GEESource:
         else:
             ee.Initialize(project=GEE_PROJECT)
         self.cropland = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map").eq(40)
-        # Bağlantıyı hemen doğrula; başarısızsa çağıran demo moda düşer
+        # Bağlantıyı hemen doğrula
         ee.Number(1).getInfo()
 
     # ---- Earth Engine yapı taşları -------------------------------------------------
@@ -96,92 +79,27 @@ class GEESource:
         return cur, vci
 
     def _region_geom(self, region_id):
-        return self.ee.Geometry.Polygon([REGIONS[region_id]["polygon"]])
-
-    # ---- Dışa açık arayüz ----------------------------------------------------------
-
-    def latest(self):
-        return latest_month()
-
-    def region_map(self, region_id: str, year: int, month: int) -> dict:
-        key = f"map|{region_id}|{year}|{month}|{latest_month()}"
-        data = _disk_cache(key, lambda: self._region_map(region_id, year, month))
-        # Karo URL'leri birkaç saat geçerli olduğu için her seferinde yeniden üretilir
-        try:
-            data["tiles"] = self._tiles(region_id, year, month)
-        except Exception as exc:  # karo üretilemese de ızgara verisi gösterilebilir
-            log.warning("Karo URL'si alınamadı: %s", exc)
-        return data
-
-    def _tiles(self, region_id, year, month):
-        geom = self._region_geom(region_id)
-        cur, vci = self._vci(geom, year, month)
-        ndvi_map = cur.clip(geom).getMapId({"min": 0, "max": 0.8, "palette": NDVI_PALETTE})
-        vci_map = vci.clip(geom).getMapId({"min": 0, "max": 100, "palette": VCI_PALETTE})
-        return {"ndvi": ndvi_map["tile_fetcher"].url_format,
-                "vci": vci_map["tile_fetcher"].url_format}
-
-    def _region_map(self, region_id, year, month):
+        """Havza poligonu, il sınırı veya Türkiye'nin çevreleyen dikdörtgeni."""
         ee = self.ee
-        geom = self._region_geom(region_id)
-        cur, vci = self._vci(geom, year, month)
-        prev = self._monthly(geom, ee.Date.fromYMD(year - 1, month, 1)) if year > FIRST_YEAR else None
-        img = cur.addBands(vci).addBands(self.cropland.rename("crop").unmask(0))
-        if prev is not None:
-            img = img.addBands(cur.subtract(prev).rename("change"))
-        cells = analysis.grid_cells(REGIONS[region_id]["polygon"])
-        fc = ee.FeatureCollection([
-            ee.Feature(ee.Geometry.Rectangle(c["bbox"]), {"id": c["id"]}) for c in cells
-        ])
-        stats = img.reduceRegions(collection=fc, reducer=ee.Reducer.mean(), scale=200, tileScale=4)
-        by_id = {f["properties"]["id"]: f["properties"] for f in stats.getInfo()["features"]}
-        features = []
-        for cell in cells:
-            p = by_id.get(cell["id"], {})
-            if (p.get("crop") or 0) < 0.05:
-                continue  # tarım alanı yok denecek kadar az
-            v = p.get("VCI")
-            cls = analysis.classify_vci(v)
-            features.append(analysis.cell_feature(cell, {
-                "ndvi": _r(p.get("NDVI"), 3),
-                "vci": _r(v, 1),
-                "ndvi_change": _r(p.get("change"), 3),
-                "crop_fraction": _r(p.get("crop"), 2),
-                "class": cls["key"], "class_label": cls["label"], "color": cls["color"],
-            }))
-        return {"type": "FeatureCollection", "features": features}
-
-    def _series(self, geom, scale):
-        ee = self.ee
-        months = month_range(latest_month())
-        start = ee.Date.fromYMD(FIRST_YEAR, 1, 1)
-
-        def one(i):
-            d = start.advance(i, "month")
-            val = self._monthly(geom, d).reduceRegion(
-                reducer=ee.Reducer.mean(), geometry=geom, scale=scale,
-                maxPixels=1e10, bestEffort=True, tileScale=4).get("NDVI")
-            return ee.Feature(None, {"t": d.format("YYYY-MM"), "ndvi": val})
-
-        fc = ee.FeatureCollection(ee.List.sequence(0, len(months) - 1).map(one))
-        return [{"t": f["properties"]["t"], "ndvi": _r(f["properties"].get("ndvi"), 4)}
-                for f in fc.getInfo()["features"]]
-
-    def region_monthly(self, region_id: str) -> list[dict]:
-        key = f"series|{region_id}|{latest_month()}"
-        return _disk_cache(key, lambda: self._series(self._region_geom(region_id), 500))
-
-    def point_monthly(self, lat: float, lon: float) -> list[dict]:
-        key = f"point|{lat:.4f}|{lon:.4f}|{latest_month()}"
-        # ~3 hektarlık bir tarla büyüklüğü
-        geom = self.ee.Geometry.Point([lon, lat]).buffer(100)
-        return _disk_cache(key, lambda: self._series(geom, 10))
+        reg = regions.registry()[region_id]
+        if reg["kind"] == "havza":
+            return ee.Geometry.Polygon([reg["polygon"]])
+        if reg["kind"] == "il":
+            p = next(p for p in regions.provinces() if p["id"] == region_id)
+            return ee.Geometry(p["geometry"])
+        return ee.Geometry.Rectangle(reg["bbox"])
 
     # ---- Depo (data/store) için toplu sorgular ---------------------------------------
 
+    @staticmethod
+    def _cell_bbox(c):
+        h = GRID_STEP / 2
+        return [c["lon"] - h, c["lat"] - h, c["lon"] + h, c["lat"] + h]
+
     def _cells_fc(self, cells):
         ee = self.ee
-        return ee.FeatureCollection([ee.Feature(ee.Geometry.Rectangle(c["bbox"]), {"id": c["id"]}) for c in cells])
+        return ee.FeatureCollection([ee.Feature(ee.Geometry.Rectangle(self._cell_bbox(c)), {"id": c["id"]})
+                                     for c in cells])
 
     def _reduce_cells(self, img, cells, name, scale):
         stats = img.reduceRegions(collection=self._cells_fc(cells),
@@ -191,13 +109,15 @@ class GEESource:
         by_id = {r["properties"]["id"]: r["properties"].get(name) for r in rows}
         return [_r(by_id.get(c["id"]), 4) for c in cells]
 
-    def crop_fractions(self, region_id, cells):
-        """Her hücrede tarım alanı (ESA WorldCover sınıf 40) oranı."""
+    def crop_fractions(self, cells):
+        """Her karede tarım alanı (ESA WorldCover sınıf 40) oranı."""
         return self._reduce_cells(self.cropland.toFloat(), cells, "crop", 100)
 
-    def grid_month(self, region_id, year, month, cells):
-        """Bir ayın medyan NDVI kompozitinin her hücredeki ortalaması (sadece tarım pikselleri)."""
-        geom = self._region_geom(region_id)
+    def grid_month(self, year, month, cells):
+        """Bir ayın medyan NDVI kompozitinin her karedeki ortalaması (sadece tarım pikselleri)."""
+        boxes = [self._cell_bbox(c) for c in cells]
+        geom = self.ee.Geometry.Rectangle([min(b[0] for b in boxes), min(b[1] for b in boxes),
+                                           max(b[2] for b in boxes), max(b[3] for b in boxes)])
         img = self._monthly(geom, self.ee.Date.fromYMD(year, month, 1))
         return self._reduce_cells(img, cells, "NDVI", 200)
 
@@ -214,9 +134,8 @@ class GEESource:
             url = img.clip(geom).getThumbURL({**base, **vis})
             with urllib.request.urlopen(url, timeout=600) as resp:
                 out[name] = resp.read()
-        lons = [p[0] for p in REGIONS[region_id]["polygon"]]
-        lats = [p[1] for p in REGIONS[region_id]["polygon"]]
-        out["bounds"] = [[min(lats), min(lons)], [max(lats), max(lons)]]
+        x0, y0, x1, y1 = regions.registry()[region_id]["bbox"]
+        out["bounds"] = [[y0, x0], [y1, x1]]
         return out
 
     def export_geotiff(self, region_id: str, year: int, month: int, folder="TUBITAK_Kuraklik"):

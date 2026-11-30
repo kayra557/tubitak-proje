@@ -17,7 +17,7 @@ import math
 from functools import lru_cache
 
 from . import analysis, store
-from .config import REGIONS
+from .config import BASINS
 from .sources_common import latest_month, month_range
 from .store_source import StoreSource
 
@@ -40,7 +40,7 @@ def _smooth(lat: float, lon: float, k: float) -> float:
 
 
 def _region_peak(lat: float, lon: float) -> int:
-    for reg in REGIONS.values():
+    for reg in BASINS.values():
         if analysis.point_in_polygon(lon, lat, reg["polygon"]):
             return reg["peak_month"]
     return 5
@@ -72,21 +72,21 @@ def ndvi_at(lat: float, lon: float, year: int, month: int, peak: int | None = No
     return round(max(-0.1, min(0.92, val)), 4)
 
 
-def demo_store(region_id: str, latest: tuple[int, int]) -> dict:
-    """Bir bölge için tüm ayları içeren yapay depo (gerçek depoyla aynı yapıda)."""
-    reg = REGIONS[region_id]
-    cells = [{**c, "crop": 1.0 if _is_cropland(c["lat"], c["lon"]) else 0.0}
-             for c in analysis.grid_cells(reg["polygon"])]
-    st = store.new_store(region_id, "demo", cells)
+def demo_store(latest: tuple[int, int]) -> dict:
+    """Türkiye ızgarası için bütün ayları içeren yapay depo (gerçek depoyla aynı yapıda)."""
+    st = store.new_store("demo")
+    for c in st["cells"]:
+        c["crop"] = 1.0 if _is_cropland(c["lat"], c["lon"]) else 0.0
+    peaks = [_region_peak(c["lat"], c["lon"]) for c in st["cells"]]
     for y, m in month_range(latest):
         store.set_month(st, f"{y}-{m:02d}", [
-            ndvi_at(c["lat"], c["lon"], y, m, reg["peak_month"]) if c["crop"] else None for c in cells])
+            ndvi_at(c["lat"], c["lon"], y, m, pk) if c["crop"] else None for c, pk in zip(st["cells"], peaks)])
     return st
 
 
 @lru_cache(maxsize=2)
-def _demo_stores(latest: tuple[int, int]) -> dict:
-    return {rid: demo_store(rid, latest) for rid in REGIONS}
+def _demo_store(latest: tuple[int, int]) -> dict:
+    return demo_store(latest)
 
 
 class DemoSource(StoreSource):
@@ -94,4 +94,4 @@ class DemoSource(StoreSource):
     label = "Demo (yapay veri)"
 
     def __init__(self):
-        super().__init__(_demo_stores(latest_month()))
+        super().__init__(_demo_store(latest_month()))

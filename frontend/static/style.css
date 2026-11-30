@@ -190,3 +190,15 @@ footer { text-align: center; color: var(--muted); font-size: .8rem; padding: 1re
 }
 .season-note p { margin: 0; }
 .season-note button { justify-self: start; background: #fff; color: #4a3800; border-color: #e0c06a; }
+
+/* Türkiye görünümü: il sıralaması, geri dönüş bağlantısı */
+button.link {
+  background: none; border: none; padding: 0; color: var(--accent); cursor: pointer; font: inherit;
+  font-size: .85rem; text-align: left; justify-self: start;
+}
+button.link:hover { text-decoration: underline; }
+.ranking h3 { margin: .2rem 0 .3rem; font-size: .9rem; }
+.ranking ol { margin: 0; padding-left: 1.3rem; display: grid; gap: .15rem; font-size: .85rem; }
+.ranking li span { float: right; color: var(--warn); font-weight: 600; }
+.legend .hint { margin-top: .3rem; font-size: .72rem; color: #5f6d64; }
+.zoom-low .place-label.il span { font-size: 10px; }

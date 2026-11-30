@@ -1,8 +1,8 @@
-"""Uygulama ayarları ve izlenen bölgeler.
+"""Uygulama ayarları.
 
-Bölge sınırları havzaların yaklaşık (sadeleştirilmiş) poligonlarıdır.
-Resmî DSİ havza sınırları elinizdeyse `data/regions/<id>.geojson` dosyası
-olarak koyabilirsiniz; uygulama onu otomatik olarak kullanır.
+Türkiye geneli ve 81 il `backend/regions.py` içinde tanımlanır. Burada ayrıca öne çıkan
+üç tarım havzasının yaklaşık (sadeleştirilmiş) sınırları vardır. Resmî DSİ havza sınırları
+elinizdeyse `data/regions/<id>.geojson` dosyası olarak koyabilirsiniz; otomatik kullanılır.
 """
 import json
 import os
@@ -11,13 +11,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 DB_PATH = Path(os.environ.get("DB_PATH", DATA_DIR / "uyarilar.db"))
-CACHE_DIR = DATA_DIR / "cache"
+PROVINCES_FILE = DATA_DIR / "provinces.geojson"
 
 # Google Earth Engine kimlik bilgileri (bkz. README)
 GEE_PROJECT = os.environ.get("GEE_PROJECT")
 GEE_SERVICE_ACCOUNT = os.environ.get("GEE_SERVICE_ACCOUNT")
 GEE_KEY_FILE = os.environ.get("GEE_KEY_FILE")
-# "demo" verilirse GEE hiç denenmez
+# "demo": her zaman yapay veri; "store": yalnızca data/store'daki gerçek veri; "auto": varsa gerçek, yoksa demo
 DATA_MODE = os.environ.get("DATA_MODE", "auto")
 
 # E-posta uyarıları (boş bırakılırsa uyarılar sadece sitede gösterilir)
@@ -42,11 +42,9 @@ VCI_CLASSES = [
     (101, "saglikli", "Sağlıklı", "#1a9850"),
 ]
 
-_DEFAULT_REGIONS = {
+_DEFAULT_BASINS = {
     "konya": {
         "name": "Konya Kapalı Havzası",
-        "center": [37.95, 33.1],
-        "zoom": 8,
         # Ana ürün: kışlık buğday/arpa, şeker pancarı, mısır
         "peak_month": 5,
         "polygon": [
@@ -58,8 +56,6 @@ _DEFAULT_REGIONS = {
     },
     "gediz": {
         "name": "Gediz Havzası",
-        "center": [38.65, 28.2],
-        "zoom": 9,
         # Üzüm, pamuk, mısır, zeytin
         "peak_month": 6,
         "polygon": [
@@ -70,8 +66,6 @@ _DEFAULT_REGIONS = {
     },
     "menderes": {
         "name": "Büyük Menderes Havzası",
-        "center": [37.85, 28.6],
-        "zoom": 8,
         # Pamuk, incir, zeytin, mısır
         "peak_month": 7,
         "polygon": [
@@ -83,9 +77,9 @@ _DEFAULT_REGIONS = {
 }
 
 
-def _load_regions():
+def _load_basins():
     regions = {}
-    for rid, reg in _DEFAULT_REGIONS.items():
+    for rid, reg in _DEFAULT_BASINS.items():
         reg = dict(reg)
         custom = DATA_DIR / "regions" / f"{rid}.geojson"
         if custom.exists():
@@ -97,4 +91,4 @@ def _load_regions():
     return regions
 
 
-REGIONS = _load_regions()
+BASINS = _load_basins()
