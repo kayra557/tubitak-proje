@@ -1,7 +1,9 @@
 """QGIS için veri dışa aktarımı.
 
-  python -m scripts.export_qgis konya 2025 5            → GeoJSON ızgara (her modda çalışır)
-  python -m scripts.export_qgis konya 2025 5 --geotiff  → 30 m NDVI+VCI GeoTIFF'i Google Drive'a (GEE gerekir)
+  python -m scripts.export_qgis il-42 2025 5            → GeoJSON ızgara (her modda çalışır)
+  python -m scripts.export_qgis il-42 2025 5 --geotiff  → 30 m NDVI+VCI GeoTIFF'i Google Drive'a (GEE gerekir)
+
+Bölge kimlikleri: "tr" (Türkiye), "konya" / "gediz" / "menderes" (havzalar), "il-01" … "il-81" (plaka kodu).
 
 GeoJSON'u QGIS'te "Katman > Katman Ekle > Vektör Katman" ile açın ve
 "vci" alanına göre "Kademeli" sembolojiyle renklendirin.
@@ -20,10 +22,12 @@ if __name__ == "__main__":
     ap.add_argument("--geotiff", action="store_true")
     a = ap.parse_args()
     if a.geotiff:
-        src = service.source()
-        if src.mode != "gee":
-            raise SystemExit("GeoTIFF dışa aktarımı için Google Earth Engine bağlantısı gerekli (bkz. README).")
-        print("GEE görevi başlatıldı:", src.export_geotiff(a.region, a.year, a.month),
+        try:
+            from backend.gee_source import GEESource
+            gee = GEESource()
+        except Exception as exc:
+            raise SystemExit(f"GeoTIFF için Google Earth Engine bağlantısı gerekli (bkz. README): {exc}")
+        print("GEE görevi başlatıldı:", gee.export_geotiff(a.region, a.year, a.month),
               "→ https://code.earthengine.google.com/tasks adresinden takip edin.")
     else:
         data = service.region_map(a.region, a.year, a.month)

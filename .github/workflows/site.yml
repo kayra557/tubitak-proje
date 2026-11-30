@@ -31,6 +31,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      deploy: ${{ steps.site.outputs.deploy }}
     timeout-minutes: 350
     env:
       GEE_KEY_JSON: ${{ secrets.GEE_KEY_JSON }}
@@ -86,7 +88,26 @@ jobs:
           fi
 
       - name: Siteyi üret
-        run: python -m scripts.build_site --out _site
+        id: site
+        # GEE anahtarı varken gerçek veri yoksa (ör. Türkiye verisi ilk kez çekilmeden) site üretilmez;
+        # yayındaki eski site olduğu gibi kalır, demo veriyle değişmez.
+        run: |
+          set +e
+          if [ -n "$GEE_KEY_JSON" ]; then
+            python -m scripts.build_site --out _site --require-real
+          else
+            python -m scripts.build_site --out _site
+          fi
+          code=$?
+          set -e
+          if [ "$code" = "3" ]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Gerçek uydu verisi yok; site yayınlanmadı. Actions'tan 'Run workflow' ile veriyi çekin."
+          elif [ "$code" = "0" ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            exit "$code"
+          fi
 
       - name: Özet
         if: always()
@@ -98,17 +119,22 @@ jobs:
             fi
             echo "- Uydu verisi güncelleme: ${{ steps.update.outcome || 'atlandı' }}"
             echo "- Çiftçi uyarıları: ${{ steps.alerts.outcome || 'atlandı' }}"
+            if [ "${{ steps.site.outputs.deploy }}" = "false" ]; then
+              echo "- ⏸️ Gerçek uydu verisi henüz yok: site **yayınlanmadı**, eski site yayında kaldı. Actions → Run workflow ile veriyi çekin."
+            fi
             if [ "${{ steps.update.outcome }}" = "failure" ] || [ "${{ steps.alerts.outcome }}" = "failure" ]; then
               echo "- ❌ Bir adım hata verdi; ayrıntı için o adımın kayıtlarını açın."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-pages-artifact@v3
+        if: steps.site.outputs.deploy == 'true'
         with:
           path: _site
 
   deploy:
     needs: build
+    if: needs.build.outputs.deploy == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>KuraklıkGözü – Uydu ile Tarımsal Kuraklık İzleme</title>
-  <meta name="description" content="Sentinel-2 uydu verisi ve NDVI ile Türkiye tarım havzalarında kuraklık izleme ve çiftçi uyarı sistemi.">
+  <meta name="description" content="Sentinel-2 uydu verisi ve NDVI ile Türkiye'nin 81 ilinde tarım alanlarında kuraklık izleme ve çiftçi uyarı sistemi.">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🛰️</text></svg>">
   <link rel="stylesheet" href="static/vendor/leaflet/leaflet.css">
   <link rel="stylesheet" href="static/style.css">
@@ -37,9 +37,10 @@
   <!-- ============ KONTROLLER + HARİTA ============ -->
   <section id="harita" class="dashboard">
     <aside class="panel controls">
-      <label>Bölge
+      <label>Bölge (Türkiye, havza veya il)
         <select id="region"></select>
       </label>
+      <button id="back-tr" class="link" type="button">← Türkiye geneline dön</button>
       <div class="row">
         <label>Yıl <select id="year"></select></label>
         <label>Ay <select id="month"></select></label>
@@ -57,7 +58,7 @@
       </fieldset>
       <div class="btns">
         <button id="play" class="secondary" title="Seçili ay için yılları sırayla göster">▶ Yılları oynat</button>
-        <a id="export" class="secondary button" download>⬇ QGIS için indir</a>
+        <button id="export" class="secondary" type="button" title="Haritadaki kareleri GeoJSON olarak indir">⬇ QGIS için indir</button>
       </div>
 
       <div class="stats" id="stats">
@@ -66,7 +67,12 @@
         <div class="stat"><span id="s-ndvi">–</span><small>ort. NDVI</small></div>
       </div>
       <div class="bars" id="class-bars"></div>
-      <p class="hint">Haritada bir noktaya tıklayın → o tarlanın 2017'den bugüne uydu geçmişi ve önerileri.</p>
+      <div id="ranking" class="ranking" hidden>
+        <h3>En kurak 10 il (bu ay)</h3>
+        <ol id="ranking-list"></ol>
+      </div>
+      <p class="hint">Türkiye haritasında bir ile tıklayın → ilin içinde hangi bölgenin kurak, hangisinin sağlıklı
+        olduğunu kare kare görün. Bir kareye tıklayın → oranın 2017'den bugüne uydu geçmişi ve önerileri.</p>
     </aside>
 
     <div class="map-wrap">
@@ -79,11 +85,11 @@
   <!-- ============ TARLA ANALİZİ ============ -->
   <section id="tarla" class="panel" hidden>
     <div class="section-head">
-      <h2>📍 Tarla analizi <small id="p-place"></small> <small id="p-coord"></small></h2>
+      <h2>📍 Seçilen yerin analizi <small id="p-place"></small> <small id="p-coord"></small></h2>
       <button id="p-subscribe" class="primary">Bu tarla için uyarı al</button>
     </div>
-    <p class="sub" id="p-scale" hidden>Değerler, tıkladığınız noktayı içeren yaklaşık 10 km × 10 km'lik karedeki
-      tarım alanlarının ortalamasıdır (haritada seçili kare).</p>
+    <p class="sub" id="p-scale">Değerler, tıkladığınız noktayı içeren yaklaşık 10 km × 10 km'lik karedeki
+      tarım alanlarının ortalamasıdır.</p>
     <div class="point-grid">
       <div>
         <div class="status-card" id="p-status"></div>
@@ -109,7 +115,6 @@
       <h2>Kurak tarım alanı oranı (<span id="dh-month"></span>)</h2>
       <p class="sub">VCI &lt; 35 olan tarım alanlarının payı.</p>
       <div class="chart-box"><canvas id="c-drought"></canvas></div>
-      <button id="dh-load" class="secondary" hidden>Hesapla</button>
     </div>
     <div class="panel">
       <h2>Bu yıl vs. ortalama yıl</h2>
@@ -177,10 +182,10 @@
       <li><span>3</span><h3>Otomatik hesaplanır</h3>
         <p>Her ayın NDVI'si, aynı ayın 2017'den beri en kötü ve en iyi değeriyle kıyaslanır:
           <b>VCI</b> (Bitkisel Durum İndeksi). VCI &lt; 35 → kuraklık. Sadece ESA WorldCover'a göre
-          <b>tarım alanı</b> olan pikseller sayılır.</p></li>
+          <b>tarım alanı</b> olan pikseller sayılır. Türkiye ~10 km'lik 8 bin kareye bölünür; her kare bir ile aittir.</p></li>
       <li><span>4</span><h3>Haritada gösterilir ve uyarılır</h3>
         <p><b style="color:#1a9850">Yeşil</b> = sağlıklı tarım, <b style="color:#b2182b">kırmızı</b> = kurak alan.
-          Abone olan çiftçiye tarlası eşik altına düşünce e-posta gider.</p></li>
+          81 ilin her biri kurak alan oranına göre renklenir. Abone olan çiftçiye tarlası eşik altına düşünce e-posta gider.</p></li>
     </ol>
     <div class="usecases">
       <div>🌾 <b>Çiftçi / devlet</b> "bu bölge kuruyor" uyarısını erken alır.</div>
@@ -191,7 +196,8 @@
 </main>
 
 <footer>
-  <p>Veri: Copernicus Sentinel-2 (ESA), ESA WorldCover 2021, Google Earth Engine · Altlık harita: Esri, OpenStreetMap.
+  <p>Veri: Copernicus Sentinel-2 (ESA), ESA WorldCover 2021, Google Earth Engine · İl sınırları: geoBoundaries,
+    © OpenStreetMap katkıcıları (CC BY-SA) · Altlık harita: Esri, OpenStreetMap.
     TÜBİTAK 2204 Lise Öğrencileri Araştırma Projesi – Yazılım / İklim Değişikliği.</p>
   <p class="hint">Öneriler bilgilendirme amaçlıdır; ziraat mühendisi veya İl Tarım Müdürlüğü tavsiyesinin yerini tutmaz.</p>
   <p class="hint" id="updated"></p>

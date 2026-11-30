@@ -3,46 +3,42 @@
 
 const MONTHS = ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz",
   "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"];
+// VCI sınıfları (backend/config.py VCI_CLASSES ile aynı)
 const CLASSES = [
-  { key: "saglikli", label: "Sağlıklı (VCI ≥ 50)", color: "#1a9850" },
-  { key: "hafif", label: "Hafif stres (35–50)", color: "#fddb6d" },
-  { key: "orta", label: "Orta kuraklık (20–35)", color: "#ef8a62" },
-  { key: "siddetli", label: "Şiddetli kuraklık (< 20)", color: "#b2182b" },
+  { key: "saglikli", label: "Sağlıklı (VCI ≥ 50)", color: "#1a9850", min: 50 },
+  { key: "hafif", label: "Hafif stres (35–50)", color: "#fddb6d", min: 35 },
+  { key: "orta", label: "Orta kuraklık (20–35)", color: "#ef8a62", min: 20 },
+  { key: "siddetli", label: "Şiddetli kuraklık (< 20)", color: "#b2182b", min: -1 },
 ];
+const NO_DATA = { key: "veri_yok", label: "Veri yok", color: "#9e9e9e" };
 const NDVI_RAMP = ["#a50026", "#d73027", "#f46d43", "#fdae61", "#fee08b",
   "#d9ef8b", "#a6d96a", "#66bd63", "#1a9850", "#006837"];
 const CHANGE_RAMP = ["#b2182b", "#ef8a62", "#fddbc7", "#f7f7f7", "#d9f0d3", "#7fbf7b", "#1b7837"];
+const DROUGHT_RAMP = ["#1a9850", "#a6d96a", "#fddb6d", "#ef8a62", "#b2182b"];
+const DROUGHT_MAX = 60; // il haritasında %60 ve üstü en koyu kırmızı
 
 const $ = (id) => document.getElementById(id);
-const state = { status: null, regions: [], region: "konya", year: null, month: null, layer: "vci",
-  mapData: null, playing: false, point: null };
+const state = { status: null, regions: [], region: "tr", year: null, month: null, layer: "vci",
+  mapData: null, playing: false, point: null, cells: [], grids: {}, ts: {}, dh: {} };
 const charts = {};
 
 // ---------------------------------------------------------------- yardımcılar
-// Statik yayında (GitHub Pages) veriler önceden üretilmiş JSON dosyalarından okunur,
-// yerel Flask sunucusunda ise API'den. Yollar göreli: site bir alt klasörde de çalışır.
+// Statik yayında (GitHub Pages) veriler önceden üretilmiş JSON dosyalarıdır; yerel Flask sunucusu
+// aynı adresleri sunar. Yollar göreli: site bir alt klasörde de çalışır.
 const STATIC = !!window.KG_STATIC;
 const pad2 = (n) => String(n).padStart(2, "0");
-const URLS = STATIC ? {
+const monthKey = (y, m) => `${y}-${pad2(m)}`;
+const URLS = {
   status: () => "api/status.json",
   regions: () => "api/regions.json",
   places: () => "api/places.json",
-  map: (r, y, m) => `api/map/${r}/${y}-${pad2(m)}.json`,
-  exportMap: (r, y, m) => `api/map/${r}/${y}-${pad2(m)}.json`,
+  provinces: () => "api/provinces.geojson",
+  cells: () => "api/cells.json",
+  grid: (key) => `api/grid/${key}.json`,
   timeseries: (r) => `api/timeseries/${r}.json`,
-  droughtHistory: (r, m) => `api/drought-history/${r}/${m}.json`,
-  cell: (r, id) => `api/cell/${r}/${id}.json`,
+  droughtHistory: (r) => `api/drought-history/${r}.json`,
+  cell: (id) => `api/cell/${id}.json`,
   alerts: () => "api/alerts.json",
-} : {
-  status: () => "api/status",
-  regions: () => "api/regions",
-  places: () => "api/places",
-  map: (r, y, m) => `api/map?region=${r}&year=${y}&month=${m}`,
-  exportMap: (r, y, m) => `api/export.geojson?region=${r}&year=${y}&month=${m}`,
-  timeseries: (r) => `api/timeseries?region=${r}`,
-  droughtHistory: (r, m) => `api/drought-history?region=${r}&month=${m}`,
-  point: (lat, lon) => `api/point?lat=${lat}&lon=${lon}`,
-  alerts: () => "api/alerts",
   subscriptions: () => "api/subscriptions",
 };
 
@@ -51,16 +47,6 @@ async function api(path, opts) {
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(body.error || `Veri alınamadı (${res.status})`);
   return body;
-}
-
-// Statik modda tıklanan noktayı içeren ızgara hücresini bulur
-function findCell(lat, lon) {
-  for (const f of (state.mapData && state.mapData.features) || []) {
-    const ring = f.geometry.coordinates[0];
-    const [x0, y0] = ring[0], [x1, y1] = ring[2];
-    if (lon >= x0 && lon < x1 && lat >= y0 && lat < y1) return f.properties;
-  }
-  return null;
 }
 
 function esc(s) {
@@ -75,36 +61,110 @@ function ramp(colors, t) {
   return `rgb(${a.map((v, k) => Math.round(v + (b[k] - v) * f)).join(",")})`;
 }
 const fmt = (v, d = 2) => (v === null || v === undefined ? "–" : Number(v).toFixed(d));
-const regionObj = () => state.regions.find((r) => r.id === state.region);
+const regionObj = (id = state.region) => state.regions.find((r) => r.id === id);
+const isCountry = () => regionObj().kind === "ulke";
 const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const classify = (v) => (v === null || v === undefined ? NO_DATA : CLASSES.find((c) => v >= c.min));
+const provinceName = (id) => (regionObj(id) || {}).name || "";
 
 function cellColor(p) {
-  if (state.layer === "ndvi") return p.ndvi === null ? "#9e9e9e" : ramp(NDVI_RAMP, p.ndvi / 0.8);
-  if (state.layer === "change") return p.ndvi_change === null ? "#9e9e9e" : ramp(CHANGE_RAMP, (p.ndvi_change + 0.2) / 0.4);
+  if (state.layer === "ndvi") return p.ndvi === null ? NO_DATA.color : ramp(NDVI_RAMP, p.ndvi / 0.8);
+  if (state.layer === "change") return p.ndvi_change === null ? NO_DATA.color : ramp(CHANGE_RAMP, (p.ndvi_change + 0.2) / 0.4);
   return p.color;
 }
 
+// ---------------------------------------------------------------- veri
+// Kareler (api/cells.json) ve ayın değerleri (api/grid/YYYY-MM.json) aynı sıradadır.
+async function loadCells() {
+  const d = await api(URLS.cells());
+  state.step = d.step;
+  state.cells = d.cells.map(([id, lon, lat, il, crop]) => ({ id, lon, lat, il, crop }));
+  state.lattice = new Map(state.cells.map((c, k) =>
+    [`${Math.round(c.lon / d.step - 0.5)}_${Math.round(c.lat / d.step - 0.5)}`, k]));
+}
+
+async function getGrid(key) {
+  if (!state.grids[key]) state.grids[key] = await api(URLS.grid(key));
+  return state.grids[key];
+}
+
+function cellAt(lat, lon) {
+  // 1e-9: 37.6 / 0.1 = 375.999… gibi kayan nokta hatalarında sınırdaki nokta doğru kareye düşsün
+  const k = state.lattice.get(`${Math.floor(lon / state.step + 1e-9)}_${Math.floor(lat / state.step + 1e-9)}`);
+  return k === undefined ? null : k;
+}
+
+function summarize(props) {
+  const counts = { siddetli: 0, orta: 0, hafif: 0, saglikli: 0, veri_yok: 0 };
+  let sn = 0, nn = 0, sv = 0, nv = 0;
+  for (const p of props) {
+    counts[p.class] += 1;
+    if (p.ndvi !== null) { sn += p.ndvi; nn += 1; }
+    if (p.vci !== null) { sv += p.vci; nv += 1; }
+  }
+  const total = counts.siddetli + counts.orta + counts.hafif + counts.saglikli;
+  const pct = (n) => (total ? Math.round((n / total) * 1000) / 10 : 0);
+  return {
+    cell_count: props.length,
+    percent: { siddetli: pct(counts.siddetli), orta: pct(counts.orta), hafif: pct(counts.hafif), saglikli: pct(counts.saglikli) },
+    drought_percent: pct(counts.siddetli + counts.orta),
+    mean_ndvi: nn ? sn / nn : null, mean_vci: nv ? sv / nv : null,
+  };
+}
+
+async function buildMapData() {
+  const key = monthKey(state.year, state.month);
+  const g = await getGrid(key);
+  const h = state.step / 2;
+  const features = regionObj().cells.map((k) => {
+    const c = state.cells[k], v = g.vci[k], cls = classify(v);
+    return {
+      type: "Feature",
+      geometry: { type: "Polygon", coordinates: [[[c.lon - h, c.lat - h], [c.lon + h, c.lat - h],
+        [c.lon + h, c.lat + h], [c.lon - h, c.lat + h], [c.lon - h, c.lat - h]]] },
+      properties: { id: c.id, lat: c.lat, lon: c.lon, il: provinceName(c.il), il_id: c.il,
+        ndvi: g.ndvi[k], vci: v, ndvi_change: g.chg[k], class: cls.key, class_label: cls.label, color: cls.color },
+    };
+  });
+  const props = features.map((f) => f.properties);
+  // İllere göre özet (Türkiye haritasında iller bununla renklendirilir)
+  const byIl = {};
+  for (const p of props) (byIl[p.il_id] = byIl[p.il_id] || []).push(p);
+  const provinces = {};
+  for (const [id, list] of Object.entries(byIl)) {
+    const s = summarize(list);
+    const chg = list.filter((p) => p.ndvi_change !== null);
+    s.mean_change = chg.length ? chg.reduce((a, p) => a + p.ndvi_change, 0) / chg.length : null;
+    provinces[id] = s;
+  }
+  return { type: "FeatureCollection", features, summary: summarize(props), provinces, key };
+}
+
 // ---------------------------------------------------------------- harita
-let map, gridLayer, outlineLayer, rasterLayer, pointMarker, placeLayer;
+let map, gridLayer, outlineLayer, bordersLayer, rasterLayer, pointMarker, placeLayer;
 
 function initMap() {
-  map = L.map("map", { zoomControl: true, preferCanvas: true }).setView([38.5, 31], 7);
+  map = L.map("map", { zoomControl: true, preferCanvas: true }).setView([39, 35], 6);
   const sat = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
     { maxZoom: 18, attribution: "Uydu altlık © Esri" });
   const osm = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
     { maxZoom: 18, attribution: "© OpenStreetMap" });
   sat.addTo(map);
-  // Şehir/ilçe adları ve il sınırları: kuraklık karelerinin üstünde dursun, tıklamayı engellemesin
+  // İl/ilçe adları ve sınırlar: kuraklık karelerinin üstünde dursun, tıklamayı engellemesin
   map.createPane("labels");
   map.getPane("labels").style.zIndex = 650;
   map.getPane("labels").style.pointerEvents = "none";
+  map.createPane("borders");
+  map.getPane("borders").style.zIndex = 640;
+  map.getPane("borders").style.pointerEvents = "none";
   const labels = L.tileLayer(
     "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
     { pane: "labels", maxZoom: 18, attribution: "Yer adları © Esri" });
 
   placeLayer = L.layerGroup().addTo(map);
+  bordersLayer = L.layerGroup().addTo(map);
   L.control.layers({ "Uydu görüntüsü": sat, "Sokak haritası": osm },
-    { "İl ve ilçe adları (Türkçe)": placeLayer, "Esri yer adları ve sınırlar": labels },
+    { "İl ve ilçe adları": placeLayer, "İl sınırları": bordersLayer, "Esri yer adları ve sınırlar": labels },
     { position: "topright" }).addTo(map);
   map.on("zoomend", updatePlaceVisibility);
   L.control.scale({ imperial: false }).addTo(map);
@@ -119,74 +179,113 @@ function nearestPlace(lat, lon) {
     const d = Math.hypot(dx, dy);
     if (!best || d < best.distance_km) best = { ...p, distance_km: Math.round(d * 10) / 10 };
   }
-  return best;
+  return best && best.distance_km <= 25 ? best : null;
 }
 
-function drawPlaces(list) {
-  state.places = list;
-  list.forEach((p) => {
-    L.marker([p.lat, p.lon], {
-      interactive: false, keyboard: false, pane: "labels",
-      icon: L.divIcon({ className: `place-label ${p.type}`, html: `<span>${esc(p.name)}</span>`, iconSize: null }),
-    }).addTo(placeLayer);
-  });
+function drawPlaces(ilceler) {
+  state.places = ilceler;
+  const label = (lat, lon, name, type) => L.marker([lat, lon], {
+    interactive: false, keyboard: false, pane: "labels",
+    icon: L.divIcon({ className: `place-label ${type}`, html: `<span>${esc(name)}</span>`, iconSize: null }),
+  }).addTo(placeLayer);
+  state.regions.filter((r) => r.kind === "il").forEach((r) => label(r.label[1], r.label[0], r.name, "il"));
+  ilceler.forEach((p) => label(p.lat, p.lon, p.name, "ilce"));
   updatePlaceVisibility();
 }
 
 function updatePlaceVisibility() {
-  map.getContainer().classList.toggle("show-ilce", map.getZoom() >= 9);
+  const z = map.getZoom();
+  map.getContainer().classList.toggle("show-ilce", z >= 9);
+  map.getContainer().classList.toggle("zoom-low", z <= 6);
+}
+
+function drawBorders() {
+  bordersLayer.clearLayers();
+  L.geoJSON(state.provinces, { pane: "borders", interactive: false,
+    style: { color: "#ffffff", weight: 0.8, opacity: 0.55, fill: false } }).addTo(bordersLayer);
+}
+
+function provinceStyle(id) {
+  const s = state.mapData.provinces[id];
+  let color = NO_DATA.color;
+  if (s && s.cell_count) {
+    if (state.layer === "ndvi") color = s.mean_ndvi === null ? NO_DATA.color : ramp(NDVI_RAMP, s.mean_ndvi / 0.8);
+    else if (state.layer === "change") color = s.mean_change === null ? NO_DATA.color : ramp(CHANGE_RAMP, (s.mean_change + 0.2) / 0.4);
+    else color = ramp(DROUGHT_RAMP, s.drought_percent / DROUGHT_MAX);
+  }
+  return { color: "#ffffff", weight: 1, opacity: 0.9, fillColor: color, fillOpacity: 0.72 };
 }
 
 function drawGrid() {
   if (gridLayer) gridLayer.remove();
-  const d = state.mapData;
-  gridLayer = L.geoJSON(d, {
-    style: (f) => ({ color: cellColor(f.properties), weight: 0.4, fillColor: cellColor(f.properties),
-      fillOpacity: $("raster").checked ? 0.0 : 0.62, opacity: $("raster").checked ? 0.3 : 0.8 }),
-    onEachFeature: (f, layer) => {
-      const p = f.properties;
-      layer.bindTooltip(
-        `<b>${esc(p.class_label)}</b><br>NDVI: ${fmt(p.ndvi)} · VCI: ${fmt(p.vci, 0)}` +
-        (p.ndvi_change !== null ? `<br>Geçen yıla göre: ${p.ndvi_change > 0 ? "+" : ""}${fmt(p.ndvi_change)}` : ""),
-        { sticky: true });
-      layer.on("click", (e) => { L.DomEvent.stopPropagation(e); loadPoint(e.latlng.lat, e.latlng.lng); });
-    },
-  }).addTo(map);
+  if (isCountry()) {
+    // Türkiye görünümü: her il, kurak tarım alanı oranına göre renklenir; tıklayınca o ile geçilir
+    gridLayer = L.geoJSON(state.provinces, {
+      style: (f) => provinceStyle(f.properties.id),
+      onEachFeature: (f, layer) => {
+        const id = f.properties.id, s = state.mapData.provinces[id];
+        layer.bindTooltip(s && s.cell_count
+          ? `<b>${esc(f.properties.name)}</b><br>Kurak tarım alanı: <b>%${s.drought_percent}</b>` +
+            `<br>Ort. VCI: ${fmt(s.mean_vci, 0)} · NDVI: ${fmt(s.mean_ndvi)}<br><i>Ayrıntı için tıklayın</i>`
+          : `<b>${esc(f.properties.name)}</b><br>Tarım alanı verisi yok`, { sticky: true });
+        layer.on("click", (e) => { L.DomEvent.stopPropagation(e); selectRegion(id); });
+      },
+    }).addTo(map);
+  } else {
+    gridLayer = L.geoJSON(state.mapData, {
+      style: (f) => ({ color: cellColor(f.properties), weight: 0.4, fillColor: cellColor(f.properties),
+        fillOpacity: $("raster").checked ? 0.0 : 0.62, opacity: $("raster").checked ? 0.3 : 0.8 }),
+      onEachFeature: (f, layer) => {
+        const p = f.properties;
+        layer.bindTooltip(
+          `<b>${esc(p.class_label)}</b> · ${esc(p.il)}<br>NDVI: ${fmt(p.ndvi)} · VCI: ${fmt(p.vci, 0)}` +
+          (p.ndvi_change !== null ? `<br>Geçen yıla göre: ${p.ndvi_change > 0 ? "+" : ""}${fmt(p.ndvi_change)}` : ""),
+          { sticky: true });
+        layer.on("click", (e) => { L.DomEvent.stopPropagation(e); loadPoint(e.latlng.lat, e.latlng.lng); });
+      },
+    }).addTo(map);
+  }
   drawLegend();
 }
 
 function drawRaster() {
   if (rasterLayer) { rasterLayer.remove(); rasterLayer = null; }
   if (!$("raster").checked) return;
-  const attribution = "Sentinel-2 / Google Earth Engine";
-  if (STATIC) {
-    // Statik yayında sadece son ayın görüntüsü vardır
-    const ri = (state.status.raster || {})[state.region];
-    if (!ri || ri.period !== `${state.year}-${pad2(state.month)}`) return;
-    rasterLayer = L.imageOverlay(state.layer === "ndvi" ? ri.ndvi : ri.vci, ri.bounds,
-      { opacity: 0.85, attribution }).addTo(map);
-  } else {
-    const tiles = state.mapData && state.mapData.tiles;
-    if (!tiles) return;
-    rasterLayer = L.tileLayer(state.layer === "ndvi" ? tiles.ndvi : tiles.vci, { opacity: 0.85, attribution }).addTo(map);
-  }
+  // Statik yayında yalnızca havzaların son ayı için 10 m görüntü vardır
+  const ri = (state.status.raster || {})[state.region];
+  if (!ri || ri.period !== monthKey(state.year, state.month)) return;
+  rasterLayer = L.imageOverlay(state.layer === "ndvi" ? ri.ndvi : ri.vci, ri.bounds,
+    { opacity: 0.85, attribution: "Sentinel-2 / Google Earth Engine" }).addTo(map);
   if (gridLayer) gridLayer.bringToFront();
 }
 
 function drawOutline() {
-  if (outlineLayer) outlineLayer.remove();
+  if (outlineLayer) { outlineLayer.remove(); outlineLayer = null; }
   const r = regionObj();
-  outlineLayer = L.polygon(r.polygon.map(([lon, lat]) => [lat, lon]),
-    { color: "#ffffff", weight: 2, dashArray: "6 4", fill: false, interactive: false }).addTo(map);
+  const style = { color: "#ffffff", weight: 2.5, dashArray: "6 4", fill: false, interactive: false, pane: "borders" };
+  if (r.kind === "havza") {
+    outlineLayer = L.polygon(r.polygon.map(([lon, lat]) => [lat, lon]), style).addTo(map);
+  } else if (r.kind === "il") {
+    const f = state.provinces.features.find((x) => x.properties.id === r.id);
+    outlineLayer = L.geoJSON(f, { style, pane: "borders", interactive: false }).addTo(map);
+  }
+}
+
+function fitRegion() {
+  const [x0, y0, x1, y1] = regionObj().bbox;
+  map.fitBounds([[y0, x0], [y1, x1]], { padding: [10, 10] });
 }
 
 function drawLegend() {
   const el = $("legend");
-  if (state.layer === "vci") {
+  if (isCountry() && state.layer === "vci") {
+    el.innerHTML = `<b>Kurak tarım alanı oranı (il)</b><div class="ramp" style="background:linear-gradient(90deg,${DROUGHT_RAMP.join(",")})"></div>
+      <div class="ends"><span>%0</span><span>%${DROUGHT_MAX}+</span></div><div class="hint">Bir ile tıklayın → kare kare ayrıntı</div>`;
+  } else if (state.layer === "vci") {
     el.innerHTML = "<b>Kuraklık durumu (VCI)</b>" + CLASSES.map((c) =>
       `<div class="item"><span class="sw" style="background:${c.color}"></span>${c.label}</div>`).join("");
   } else if (state.layer === "ndvi") {
-    el.innerHTML = `<b>NDVI (bitki örtüsü)</b><div class="ramp" style="background:linear-gradient(90deg,${NDVI_RAMP.join(",")})"></div>
+    el.innerHTML = `<b>NDVI (bitki örtüsü)${isCountry() ? " – il ortalaması" : ""}</b><div class="ramp" style="background:linear-gradient(90deg,${NDVI_RAMP.join(",")})"></div>
       <div class="ends"><span>0 çıplak toprak</span><span>0.8 yoğun bitki</span></div>`;
   } else {
     el.innerHTML = `<b>NDVI değişimi (geçen yılın aynı ayına göre)</b><div class="ramp" style="background:linear-gradient(90deg,${CHANGE_RAMP.join(",")})"></div>
@@ -205,23 +304,47 @@ function renderStats() {
       <div class="track"><div class="fill" style="width:${pct}%;background:${c.color}"></div></div>
       <span class="pct">%${pct}</span></div>`;
   }).join("");
+  renderRanking();
+}
+
+// Türkiye görünümünde en kurak 10 il
+function renderRanking() {
+  const box = $("ranking");
+  if (!isCountry()) { box.hidden = true; return; }
+  const rows = Object.entries(state.mapData.provinces)
+    .filter(([, s]) => s.cell_count >= 5)
+    .sort((a, b) => b[1].drought_percent - a[1].drought_percent).slice(0, 10);
+  box.hidden = false;
+  $("ranking-list").innerHTML = rows.map(([id, s]) =>
+    `<li><button class="link" data-il="${id}">${esc(provinceName(id))}</button><span>%${s.drought_percent}</span></li>`).join("");
 }
 
 async function loadMap() {
   $("map-loading").hidden = false;
   try {
     updateSeasonNote();
-    state.mapData = await api(URLS.map(state.region, state.year, state.month));
+    state.mapData = await buildMapData();
     drawGrid();
     drawRaster();
     renderStats();
-    $("export").href = URLS.exportMap(state.region, state.year, state.month);
-    $("export").setAttribute("download", `${state.region}_${state.year}_${pad2(state.month)}_kuraklik.geojson`);
   } catch (e) {
     alert("Harita yüklenemedi: " + e.message);
   } finally {
     $("map-loading").hidden = true;
   }
+}
+
+// Haritadaki kareleri QGIS'te açılabilir GeoJSON olarak indirir
+function exportGeoJSON() {
+  const fc = { type: "FeatureCollection", features: state.mapData.features };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(fc)], { type: "application/geo+json" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${state.region}_${monthKey(state.year, state.month)}_kuraklik.geojson`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
 // ---------------------------------------------------------------- grafikler
@@ -239,14 +362,13 @@ function setChart(id, config) {
 
 // Bölgenin zaman serisi (bir kez indirilir); en yeşil ay buradan, gerçek uydu verisinden hesaplanır
 async function getTimeseries(region) {
-  state.ts = state.ts || {};
   if (!state.ts[region]) state.ts[region] = await api(URLS.timeseries(region));
   return state.ts[region];
 }
 
 function peakMonth(region) {
-  const ts = (state.ts || {})[region];
-  return (ts && ts.phenology && ts.phenology.peak_month) || state.regions.find((r) => r.id === region).peak_month;
+  const ts = state.ts[region];
+  return (ts && ts.phenology && ts.phenology.peak_month) || regionObj(region).peak_month;
 }
 
 // Büyüme mevsimi: zirveden 2 ay önce – 1 ay sonra (ör. Konya: Mart–Haziran)
@@ -270,7 +392,7 @@ function updateSeasonNote() {
   const pm = peakMonth(state.region);
   $("season-text").textContent = `⚠️ ${MONTHS[state.month - 1]}, ${regionObj().name} için büyüme mevsimi dışında ` +
     "(hasat sonrası veya ekim öncesi). Tarlaların çoğu boş olduğundan bu ayın kuraklık sonucu güvenilir değildir. " +
-    `Bu havzada bitkiler en yeşil hâline ${MONTHS[pm - 1]} ayında ulaşıyor.`;
+    `Bu bölgede bitkiler en yeşil hâline ${MONTHS[pm - 1]} ayında ulaşıyor.`;
   $("season-go").textContent = `${MONTHS[pm - 1]} ayına geç`;
 }
 
@@ -307,7 +429,7 @@ async function loadTimeseries() {
   // Bu yıl vs. ortalama
   const ly = state.status.latest.year;
   const thisYear = Array.from({ length: 12 }, (_, i) => {
-    const row = ts.monthly.find((r) => r.t === `${ly}-${String(i + 1).padStart(2, "0")}`);
+    const row = ts.monthly.find((r) => r.t === monthKey(ly, i + 1));
     return row ? row.ndvi : null;
   });
   setChart("c-clim", {
@@ -327,16 +449,16 @@ async function loadTimeseries() {
 
 async function loadDroughtHistory() {
   $("dh-month").textContent = MONTHS[state.month - 1];
-  $("dh-load").hidden = true;
   const box = $("c-drought").parentElement;
   box.style.opacity = 0.5;
   try {
-    const rows = await api(URLS.droughtHistory(state.region, state.month));
+    if (!state.dh[state.region]) state.dh[state.region] = await api(URLS.droughtHistory(state.region));
+    const rows = state.dh[state.region][String(state.month)] || [];
     setChart("c-drought", {
       type: "bar",
       data: { labels: rows.map((r) => r.year), datasets: [{ label: "Kurak tarım alanı (%)",
         data: rows.map((r) => r.drought_percent),
-        backgroundColor: rows.map((r) => ramp(["#1a9850", "#fddb6d", "#ef8a62", "#b2182b"], r.drought_percent / 100)) }] },
+        backgroundColor: rows.map((r) => ramp(DROUGHT_RAMP, r.drought_percent / 100)) }] },
       options: { maintainAspectRatio: false, plugins: { legend: { display: false } },
         scales: { y: { min: 0, max: 100, ticks: { callback: (v) => `%${v}` } } } },
     });
@@ -345,7 +467,7 @@ async function loadDroughtHistory() {
   }
 }
 
-// ---------------------------------------------------------------- tarla analizi
+// ---------------------------------------------------------------- kare (tarla) analizi
 async function loadPoint(lat, lon) {
   state.point = { lat, lon };
   if (pointMarker) pointMarker.remove();
@@ -360,25 +482,18 @@ async function loadPoint(lat, lon) {
   sec.scrollIntoView({ behavior: "smooth", block: "nearest" });
   let r;
   try {
-    if (STATIC) {
-      const cell = findCell(lat, lon);
-      if (!cell) throw new Error("Bu nokta, seçili bölgedeki izlenen tarım alanlarının dışında. Haritadaki renkli karelerden birine tıklayın.");
-      r = await api(URLS.cell(state.region, cell.id));
-    } else {
-      r = await api(URLS.point(lat, lon));
-    }
+    const k = cellAt(lat, lon);
+    if (k === null) throw new Error("Bu nokta Türkiye'deki izlenen tarım alanlarının dışında. Haritadaki renkli bir bölgeye tıklayın.");
+    r = await api(URLS.cell(state.cells[k].id));
   } catch (e) {
     $("p-status").textContent = e.message;
     if (charts["p-chart"]) { charts["p-chart"].destroy(); delete charts["p-chart"]; }
     return;
   }
-  // Statik raporlar kare merkezine göre üretilir; yakın yerleşimi tıklanan noktaya göre yeniden bul
-  const np = (STATIC && nearestPlace(lat, lon)) || r.nearest_place;
-  if (np) {
-    $("p-place").textContent = np.type === "il"
-      ? `${np.name} il merkezine ${np.distance_km} km`
-      : `${np.name} (${np.province}) ilçesine ${np.distance_km} km`;
-  }
+  // Rapor karenin merkezine göre üretilir; yakın yerleşimi tıklanan noktaya göre bul
+  const np = nearestPlace(lat, lon);
+  $("p-place").textContent = [r.il ? `${r.il} ili` : "", np ? `${np.name} yakını (${np.distance_km} km)` : ""]
+    .filter(Boolean).join(" · ");
   const c = r.current;
   if (c) {
     const [y, m] = c.t.split("-").map(Number);
@@ -388,13 +503,13 @@ async function loadPoint(lat, lon) {
       <div class="nums"><span>NDVI <b>${fmt(c.ndvi)}</b></span><span>VCI <b>${fmt(c.vci, 0)}</b>/100</span>
       ${c.ndvi_change !== null ? `<span>Geçen yıl: <b>${c.ndvi_change > 0 ? "+" : ""}${fmt(c.ndvi_change)}</b></span>` : ""}</div>`;
   } else {
-    $("p-status").textContent = "Bu nokta için yeterli bulutsuz görüntü yok (tarım alanı dışında olabilir).";
+    $("p-status").textContent = "Bu nokta için yeterli bulutsuz görüntü yok.";
   }
   $("p-advice").innerHTML = (r.advice || []).map((t) => `<li>${esc(t)}</li>`).join("");
   setChart("p-chart", {
     type: "line",
     data: { labels: r.monthly.map((x) => x.t), datasets: [
-      { label: cellScale() ? "Bu karenin NDVI'si" : "Bu tarlanın NDVI'si", data: r.monthly.map((x) => x.ndvi), borderColor: "#1a9850",
+      { label: "Bu karenin NDVI'si", data: r.monthly.map((x) => x.ndvi), borderColor: "#1a9850",
         pointRadius: 0, tension: 0.3, spanGaps: true },
       { label: "Aynı ayın ortalaması", data: r.monthly.map((x) => r.climatology[Number(x.t.slice(5)) - 1]),
         borderColor: "#7a8a7f", borderDash: [4, 4], pointRadius: 0 },
@@ -405,8 +520,6 @@ async function loadPoint(lat, lon) {
 }
 
 // ---------------------------------------------------------------- uyarılar
-const cellScale = () => state.status && state.status.point_scale === "cell";
-
 async function loadSubscriptions() {
   if (STATIC) return;
   const subs = await api(URLS.subscriptions());
@@ -518,6 +631,19 @@ function fillYearMonth() {
   $("month").value = state.month;
 }
 
+function fillRegionSelect() {
+  const sel = $("region");
+  sel.innerHTML = "";
+  const groups = [["ulke", "Türkiye"], ["havza", "Tarım havzaları"], ["il", "İller (81)"]];
+  for (const [kind, title] of groups) {
+    const og = document.createElement("optgroup");
+    og.label = title;
+    state.regions.filter((r) => r.kind === kind).forEach((r) => og.appendChild(new Option(r.name, r.id)));
+    sel.appendChild(og);
+  }
+  sel.value = state.region;
+}
+
 async function play() {
   if (state.playing) { state.playing = false; return; }
   state.playing = true;
@@ -534,18 +660,22 @@ async function play() {
   $("play").textContent = "▶ Yılları oynat";
 }
 
+// Bölge değişince: haritayı o bölgeye götür, en yeşil ayını seç, grafikleri yenile
+async function selectRegion(id) {
+  state.region = id;
+  $("region").value = id;
+  $("back-tr").hidden = id === "tr";
+  fitRegion();
+  drawOutline();
+  await getTimeseries(id).catch(() => {});
+  goToPeak(id);
+  await loadMap();
+  loadTimeseries();
+  loadDroughtHistory();
+}
+
 function bindControls() {
-  $("region").addEventListener("change", async (e) => {
-    state.region = e.target.value;
-    const r = regionObj();
-    map.setView(r.center, r.zoom);
-    drawOutline();
-    await getTimeseries(state.region).catch(() => {});
-    goToPeak(state.region);
-    await loadMap();
-    loadTimeseries();
-    if (!state.status.live) loadDroughtHistory(); else resetDroughtHistory();
-  });
+  $("region").addEventListener("change", (e) => selectRegion(e.target.value));
   $("year").addEventListener("change", (e) => {
     state.year = Number(e.target.value);
     const { year: ly, month: lm } = state.status.latest;
@@ -556,7 +686,7 @@ function bindControls() {
   $("month").addEventListener("change", (e) => {
     state.month = Number(e.target.value);
     loadMap();
-    if (!state.status.live) loadDroughtHistory(); else resetDroughtHistory();
+    loadDroughtHistory();
   });
   document.querySelectorAll("input[name=layer]").forEach((el) => el.addEventListener("change", (e) => {
     state.layer = e.target.value;
@@ -564,19 +694,17 @@ function bindControls() {
   }));
   $("raster").addEventListener("change", () => { drawGrid(); drawRaster(); });
   $("play").addEventListener("click", play);
-  $("dh-load").addEventListener("click", loadDroughtHistory);
+  $("export").addEventListener("click", exportGeoJSON);
+  $("back-tr").addEventListener("click", () => selectRegion("tr"));
+  $("ranking-list").addEventListener("click", (e) => {
+    const id = e.target.dataset.il;
+    if (id) selectRegion(id);
+  });
   $("season-go").addEventListener("click", () => {
     goToPeak(state.region);
     loadMap();
-    if (!state.status.live) loadDroughtHistory(); else resetDroughtHistory();
+    loadDroughtHistory();
   });
-}
-
-function resetDroughtHistory() {
-  // GEE modunda her yıl için ayrı uydu analizi gerektiğinden isteğe bağlı
-  if (charts["c-drought"]) { charts["c-drought"].destroy(); delete charts["c-drought"]; }
-  $("dh-month").textContent = MONTHS[state.month - 1];
-  $("dh-load").hidden = false;
 }
 
 async function init() {
@@ -584,8 +712,10 @@ async function init() {
   initMap();
   bindControls();
   bindAlerts();
-  [state.status, state.regions] = await Promise.all([api(URLS.status()), api(URLS.regions())]);
-  api(URLS.places()).then(drawPlaces).catch(() => {});
+  [state.status, state.regions, state.provinces] = await Promise.all(
+    [api(URLS.status()), api(URLS.regions()), api(URLS.provinces()), loadCells()]);
+  drawBorders();
+  api(URLS.places()).then(drawPlaces).catch(() => drawPlaces([]));
   const st = state.status;
   const badge = $("mode-badge");
   badge.textContent = st.label;
@@ -597,8 +727,7 @@ async function init() {
     $("coverage-banner").textContent = `Geçmiş uydu verisi yükleniyor: ${cov.months_have}/${cov.months_expected} ay hazır. ` +
       "Tamamlanana kadar kuraklık (VCI) karşılaştırmaları eksik yıllara dayanır.";
   }
-  $("raster-opt").hidden = !(st.live || Object.keys(st.raster || {}).length);
-  $("p-scale").hidden = !cellScale();
+  $("raster-opt").hidden = !Object.keys(st.raster || {}).length;
   if (st.built_at) {
     $("updated").textContent = `Son güncelleme: ${new Date(st.built_at).toLocaleString("tr-TR")} · ` +
       `Uydu verisi: ${MONTHS[st.latest.month - 1]} ${st.latest.year} sonuna kadar.`;
@@ -615,16 +744,9 @@ async function init() {
     else { $("form-link").hidden = true; $("form-missing").hidden = false; }
   }
 
-  // Varsayılan: bölgenin en yeşil ayı (kuraklığın en anlamlı ölçüldüğü dönem)
-  const r0 = state.regions.find((r) => r.id === state.region);
-  state.regions.forEach((r) => $("region").add(new Option(r.name, r.id)));
-  await getTimeseries(state.region).catch(() => {});
-  goToPeak(state.region);
-  map.setView(r0.center, r0.zoom);
-  drawOutline();
-  await loadMap();
-  loadTimeseries();
-  if (!state.status.live) loadDroughtHistory(); else resetDroughtHistory();
+  // Varsayılan: Türkiye geneli, en yeşil ay (kuraklığın en anlamlı ölçüldüğü dönem)
+  fillRegionSelect();
+  await selectRegion(state.region);
   loadSubscriptions();
   loadAlerts();
 }

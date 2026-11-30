@@ -1,11 +1,11 @@
 """Statik siteyi üretir (GitHub Pages gibi sunucusuz yerlerde 7/24 yayın için).
 
-Tüm haritalar, grafikler ve hücre raporları önceden hesaplanıp JSON dosyası olarak
-yazılır; site açılırken hiçbir hesaplama veya Earth Engine sorgusu yapılmaz.
+Tüm haritalar, grafikler ve kare raporları önceden hesaplanıp JSON dosyası olarak yazılır
+(içerik: backend/api.py); site açılırken hiçbir hesaplama veya Earth Engine sorgusu yapılmaz.
 
     python -m scripts.build_site               # data/store'daki gerçek veriyle (yoksa demo)
     python -m scripts.build_site --demo        # yapay veriyle
-    python -m scripts.build_site --out _site
+    python -m scripts.build_site --require-real   # gerçek veri yoksa siteyi üretmez (çıkış kodu 3)
 """
 import argparse
 import datetime as dt
@@ -15,11 +15,11 @@ import os
 import shutil
 from pathlib import Path
 
-from backend import places, service, store
-from backend.config import GEE_KEY_FILE, REGIONS, ROOT
+import sys
+
+from backend import api, regions, service, store
+from backend.config import BASINS, GEE_KEY_FILE, ROOT
 from backend.demo_source import DemoSource
-from backend.sources_common import month_range
-from backend.store_source import StoreSource
 
 log = logging.getLogger("build_site")
 
@@ -29,16 +29,18 @@ def write_json(path: Path, obj) -> None:
     path.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
-def pick_source(force_demo: bool):
+class NoRealData(Exception):
+    pass
+
+
+def pick_source(force_demo: bool, require_real: bool = False):
     if not force_demo:
-        stores = store.load_all()
-        if set(stores) == set(REGIONS) and all(st["source"] == "gee" for st in stores.values()):
-            try:
-                return StoreSource(stores)
-            except ValueError as exc:
-                log.warning("Kayıtlı veri kullanılamadı (%s); demo veriyle üretiliyor.", exc)
-        else:
-            log.warning("data/store'da tüm bölgeler için gerçek veri yok; demo veriyle üretiliyor.")
+        src = service.real_source()
+        if src is not None:
+            return src
+        if require_real:
+            raise NoRealData("data/store/tr.json içinde gerçek uydu verisi yok")
+        log.warning("data/store'da gerçek uydu verisi yok; demo veriyle üretiliyor.")
     return DemoSource()
 
 
@@ -65,7 +67,7 @@ def build_rasters(src, api: Path) -> dict:
         return {}
     y, m = src.latest()
     out = {}
-    for rid in REGIONS:
+    for rid in BASINS:  # 10 m görüntü yalnızca öne çıkan havzalar için
         try:
             t = gee.raster_thumbs(rid, y, m)
         except Exception as exc:
@@ -79,47 +81,48 @@ def build_rasters(src, api: Path) -> dict:
     return out
 
 
-def build(out: Path, force_demo: bool = False, with_raster: bool = True) -> dict:
-    src = pick_source(force_demo)
+def build(out: Path, force_demo: bool = False, with_raster: bool = True, require_real: bool = False) -> dict:
+    src = pick_source(force_demo, require_real)
     service.set_source(src)
     if out.exists():
         shutil.rmtree(out)
-    api = out / "api"
     copy_frontend(out)
 
-    latest = src.latest()
-    months = month_range(latest)
-    stats = {"maps": 0, "cells": 0}
-    for rid in REGIONS:
-        log.info("[%s] haritalar…", rid)
-        for y, m in months:
-            write_json(api / "map" / rid / f"{y}-{m:02d}.json", service.region_map(rid, y, m))
-            stats["maps"] += 1
-        write_json(api / "timeseries" / f"{rid}.json", service.region_timeseries(rid))
-        for m in range(1, 13):
-            write_json(api / "drought-history" / rid / f"{m}.json", service.drought_history(rid, m))
-        # Her tarım hücresi için tarla raporu (tıklanınca açılan panel)
-        for f in service.region_map(rid, *latest)["features"]:
-            p = f["properties"]
-            write_json(api / "cell" / rid / f"{p['id']}.json", service.point_report(p["lat"], p["lon"]))
-            stats["cells"] += 1
+    def put(path: str, obj=None):
+        write_json(out / path, api.resolve(path) if obj is None else obj)
 
-    write_json(api / "regions.json", service.regions())
-    write_json(api / "places.json", places.as_json())
+    put("api/cells.json")
+    put("api/regions.json")
+    put("api/places.json")
+    put("api/provinces.geojson")
+    for key in api.month_keys():
+        put(f"api/grid/{key}.json")
+    reg = regions.registry()
+    log.info("%d bölge için grafikler…", len(reg))
+    for rid in reg:
+        put(f"api/timeseries/{rid}.json")
+        put(f"api/drought-history/{rid}.json")
+    log.info("%d kare raporu…", len(src.active))
+    for i in src.active:
+        cid = src.cells[i]["id"]
+        put(f"api/cell/{cid}.json", api.cell_report(cid))
+
     alerts_state = store.STORE_DIR / "alerts_state.json"
     public = json.loads(alerts_state.read_text(encoding="utf-8"))["public"] if alerts_state.exists() else []
-    write_json(api / "alerts.json", public if src.mode == "gee" else [])
+    put("api/alerts.json", public if src.mode == "gee" else [])
 
     status = service.status()
     status.update({
         "static": True,
         "built_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="minutes"),
         "subscribe_form_url": os.environ.get("ABONE_FORM_URL") or None,
-        "raster": build_rasters(src, api) if with_raster else {},
+        "raster": build_rasters(src, out / "api") if with_raster else {},
     })
-    write_json(api / "status.json", status)
-    log.info("Site hazır: %s (%d harita, %d hücre raporu, mod: %s)", out, stats["maps"], stats["cells"], src.mode)
-    return {**stats, "mode": src.mode}
+    put("api/status.json", status)
+    stats = {"months": len(api.month_keys()), "regions": len(reg), "cells": len(src.active), "mode": src.mode}
+    log.info("Site hazır: %s (%d ay, %d bölge, %d kare, mod: %s)", out, stats["months"], stats["regions"],
+             stats["cells"], src.mode)
+    return stats
 
 
 def main():
@@ -127,9 +130,15 @@ def main():
     ap.add_argument("--out", default=str(ROOT / "_site"))
     ap.add_argument("--demo", action="store_true")
     ap.add_argument("--no-raster", action="store_true")
+    ap.add_argument("--require-real", action="store_true",
+                    help="gerçek uydu verisi yoksa site üretme (yayındaki site demo veriyle değişmesin)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    build(Path(a.out), a.demo, not a.no_raster)
+    try:
+        build(Path(a.out), a.demo, not a.no_raster, a.require_real)
+    except NoRealData as exc:
+        log.warning("Site üretilmedi: %s", exc)
+        sys.exit(3)
 
 
 if __name__ == "__main__":

@@ -116,13 +116,15 @@ def welcome_message(sub: dict, report: dict) -> tuple[str, str]:
     lines = [f"Merhaba {sub['name']},", "",
              "KuraklıkGözü kuraklık uyarılarına aboneliğiniz alındı.",
              f"Tarla: {field} (enlem {sub['lat']:.4f}, boylam {sub['lon']:.4f})"]
-    np = report.get("nearest_place")
-    if np:
-        lines.append(f"En yakın yerleşim: {np['name']} ({np['province']}), yaklaşık {np['distance_km']:.0f} km")
+    if report.get("il"):
+        lines.append(f"İl: {report['il']}")
+    near = report.get("near")
+    if near:
+        lines.append(f"En yakın yerleşim: {near['name']} ({near['province']}), yaklaşık {near['distance_km']:.0f} km")
     cur, pheno = report.get("current"), report.get("phenology")
     if not cur:
-        lines += ["", "Not: Bu konum şu an izlediğimiz tarım havzalarının (Konya, Gediz, Büyük Menderes) "
-                      "dışında kalıyor; bu yüzden uyarı gönderemeyebiliriz."]
+        lines += ["", "Not: Bu konum, uydu verisiyle izlediğimiz Türkiye tarım alanlarının dışında kalıyor "
+                      "(tarım alanı çok az veya Türkiye dışı); bu yüzden uyarı gönderemeyebiliriz."]
     else:
         if pheno and pheno.get("peak_month"):
             lines += ["", f"Bu bölgede bitkiler en yeşil hâline {analysis.MONTHS_TR[pheno['peak_month'] - 1]} ayında "
